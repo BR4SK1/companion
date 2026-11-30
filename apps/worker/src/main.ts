@@ -934,13 +934,10 @@ async function main(): Promise<void> {
                   loadImageContext: async ({ turnId, history, referenceTime }) => {
                     const firstHistory = history[0];
                     const lastHistory = history[history.length - 1];
-                    if (firstHistory === undefined || lastHistory === undefined) {
-                      return null;
-                    }
                     const recentImages = await imageStore.getRecentSentImagesForTurn({
                       turnId,
-                      sinceMessageId: firstHistory.id,
-                      lastHistoryMessageId: lastHistory.id,
+                      sinceMessageId: firstHistory?.id ?? null,
+                      lastHistoryMessageId: lastHistory?.id ?? null,
                       limit: 3,
                     });
                     let lastAssistantTurnId: string | null = null;

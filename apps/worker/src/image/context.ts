@@ -56,10 +56,19 @@ function formatRelativeAge(publishedAt: string, now: Date): string {
   return days === 1 ? "1 day ago" : `${String(days)} days ago`;
 }
 
+interface SentImageGroup {
+  readonly messageId: string;
+  readonly publishedAt: string;
+  readonly afterLastHistory: boolean;
+  readonly photos: RecentSentImage[];
+}
+
 /**
  * Render the session-scoped `image` system chunk from recently delivered
- * photos (oldest first). Returns null when no photos were sent in the
- * current session so photo-free chats pay zero token overhead.
+ * photos (oldest first). Photos sharing a `messageId` (multi-photo offline
+ * albums) are grouped together as one set so the model sees every shot in
+ * display order. Returns null when no photos were sent in the current
+ * session so photo-free chats pay zero token overhead.
  */
 export function renderRecentImagesContext(input: {
   readonly images: readonly RecentSentImage[];
@@ -67,15 +76,33 @@ export function renderRecentImagesContext(input: {
   readonly lastAssistantTurnId: string | null;
 }): string | null {
   if (input.images.length === 0) return null;
-  const lastIndex = input.images.length - 1;
-  const lines = input.images.map((image, index) => {
-    const isNewest = index === lastIndex;
-    const age = formatRelativeAge(image.publishedAt, input.now);
+  const groups: SentImageGroup[] = [];
+  for (const image of input.images) {
+    const previous = groups[groups.length - 1];
+    if (previous !== undefined && previous.messageId === image.messageId) {
+      previous.photos.push(image);
+    } else {
+      groups.push({
+        messageId: image.messageId,
+        publishedAt: image.publishedAt,
+        afterLastHistory: image.afterLastHistory,
+        photos: [image],
+      });
+    }
+  }
+  const lastGroupIndex = groups.length - 1;
+  const lines: string[] = [];
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index]!;
+    const isNewest = index === lastGroupIndex;
+    const age = formatRelativeAge(group.publishedAt, input.now);
     const sentRightAfterLastReply =
       isNewest &&
-      (image.afterLastHistory ||
+      (group.afterLastHistory ||
         (input.lastAssistantTurnId !== null &&
-          image.turnId === input.lastAssistantTurnId));
+          group.photos.some(
+            (photo) => photo.turnId === input.lastAssistantTurnId,
+          )));
     const timing = sentRightAfterLastReply
       ? age === "just now"
         ? "sent right after your last reply, just now"
@@ -83,9 +110,20 @@ export function renderRecentImagesContext(input: {
       : age === "just now"
         ? "sent just now"
         : `sent ${age}`;
-    const label = isNewest ? "Most recent photo" : "Earlier photo";
-    return `- ${label} (${timing}): ${image.sceneDescription}`;
-  });
+    if (group.photos.length === 1) {
+      const label = isNewest ? "Most recent photo" : "Earlier photo";
+      lines.push(`- ${label} (${timing}): ${group.photos[0]!.sceneDescription}`);
+    } else {
+      const count = String(group.photos.length);
+      const label = isNewest
+        ? `Most recent photo set (${count} photos sent together)`
+        : `Earlier photo set (${count} photos sent together)`;
+      lines.push(`- ${label} (${timing}):`);
+      for (let i = 0; i < group.photos.length; i += 1) {
+        lines.push(`  ${String(i + 1)}. ${group.photos[i]!.sceneDescription}`);
+      }
+    }
+  }
   return [
     "Authoritative record of photos already sent to the user in this conversation (photos are delivered separately by the system; never write photo-sending tags like *sends a picture* yourself):",
     ...lines,

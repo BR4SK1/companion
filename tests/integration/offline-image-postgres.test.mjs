@@ -37,6 +37,7 @@ function fixture(id) {
 function render(position, eventId, token) {
   return {
     promptId: `prompt-${position}`,
+    sceneDescription: `Offline shot ${position} in the bedroom.`,
     plan: {
       location: "bedroom",
       timePeriod: "morning",
@@ -272,5 +273,200 @@ describe("offline photo jobs (PostgreSQL)", { skip: !databaseUrl }, () => {
       ).rowCount,
       0,
     );
+  });
+
+  it("includes all published offline album shots on a fresh-session return and follow-up turns without leaking prior-session turn photos", async () => {
+    const completeTurn = async (userText, replyText) => {
+      const userMessage = await conversations.appendUserMessage({ content: userText });
+      const claimed = await conversations.claimNextTurn({
+        owner: `owner-${randomUUID()}`,
+        leaseSeconds: 60,
+      });
+      assert.equal(claimed.kind, "claimed");
+      const outcome = await conversations.publishReply({
+        turnId: claimed.work.turn.id,
+        leaseOwner: claimed.work.turn.leaseOwner,
+        content: replyText,
+      });
+      assert.equal(outcome, "published");
+      return { turnId: claimed.work.turn.id, userMessage };
+    };
+
+    // 0. Establish a turn boundary after earlier test fixtures.
+    await completeTurn("Earlier session.", "Talk soon!");
+
+    // 1. Prior session turn with its own normal photo.
+    const prior = await completeTurn("Good morning!", "Morning!");
+    await images.enqueueTurn({
+      turnId: prior.turnId,
+      patternId: "cozy_roleplay",
+      userText: "Good morning!",
+      companionResponse: "Morning!",
+      localDateTime: new Date().toISOString(),
+    });
+    const {
+      rows: [normalJob],
+    } = await pool.query(
+      `UPDATE image_job SET status = 'running', attempts = attempts + 1
+       WHERE turn_id = $1 RETURNING id`,
+      [prior.turnId],
+    );
+    assert.ok(normalJob !== undefined);
+    await images.saveRendered(normalJob.id, {
+      promptId: "prompt-prior",
+      sceneDescription: "Prior session normal photo.",
+      plan: {
+        location: "bedroom",
+        timePeriod: "morning",
+        poseCategory: "sitting",
+        poseVariantId: null,
+        expression: null,
+        handGesture: null,
+        cameraAngle: null,
+        intimacy: "casual",
+        clothingSummary: "pajamas",
+      },
+      images: [
+        {
+          filename: "prior.webp",
+          mimeType: "image/webp",
+          width: 1,
+          height: 1,
+          data: Buffer.from([99]),
+        },
+      ],
+    });
+    const publishedNormal = await conversations.publishScheduledAssistantMessage({
+      prepare: async (client) => ({
+        content: IMAGE_MESSAGE_MARKER,
+        validUntil: null,
+        cancel: async () => {},
+        recordPublication: (tx, messageId) =>
+          images.linkMessage(tx, normalJob.id, messageId),
+      }),
+    });
+    assert.equal(publishedNormal, true);
+
+    // 2. Offline event renders all 6 shots and publishes an album (force all 6 published for deterministic verification).
+    const event = fixture("worker-album-context-test");
+    await offline.register(event, 3);
+    const renderedIds = [];
+    for (const position of [5, 1, 3, 0, 2, 4]) {
+      const claim = await offline.claimShot(event.id, 3, 60_000, 2);
+      assert.equal(claim.position, position);
+      renderedIds.push(claim.id);
+      await images.saveRendered(claim.id, render(position, event.id, claim.token));
+    }
+    await finish(event);
+    const publishedAlbum = await conversations.publishScheduledAssistantMessage({
+      skipIfUserMessagesQueued: true,
+      prepare: async (client) => {
+        const album = await offline.prepareAlbum(client, event.id, 3);
+        assert.ok(album !== null);
+        return {
+          content: IMAGE_MESSAGE_MARKER,
+          validUntil: album.publishBy,
+          cancel: (tx) => offline.cancelAlbum(tx, event.id),
+          recordPublication: (tx, messageId) =>
+            offline.publishAlbum(tx, { ...album, jobIds: renderedIds }, messageId),
+        };
+      },
+    });
+    assert.equal(publishedAlbum, true);
+
+    // 3. Return turn after `gone` has empty history: must see all 6 album shots in position order, and NOT the prior-session normal photo.
+    const returnMsg = await conversations.appendUserMessage({
+      content: "Whoa, love all those pictures!",
+    });
+    const returnClaim = await conversations.claimNextTurn({
+      owner: `owner-${randomUUID()}`,
+      leaseSeconds: 60,
+    });
+    assert.equal(returnClaim.kind, "claimed");
+
+    const onReturn = await images.getRecentSentImagesForTurn({
+      turnId: returnClaim.work.turn.id,
+      sinceMessageId: null,
+      lastHistoryMessageId: null,
+      limit: 3,
+    });
+    assert.deepEqual(
+      onReturn.map((item) => item.sceneDescription),
+      [0, 1, 2, 3, 4, 5].map((p) => `Offline shot ${p} in the bedroom.`),
+    );
+    assert.ok(onReturn.every((item) => item.afterLastHistory === false));
+
+    // Also verify same-session (non-gone) sees all 6 album shots + prior normal photo under limit: 3 messages.
+    const inSession = await images.getRecentSentImagesForTurn({
+      turnId: returnClaim.work.turn.id,
+      sinceMessageId: prior.userMessage.id,
+      lastHistoryMessageId: prior.userMessage.id,
+      limit: 3,
+    });
+    assert.deepEqual(
+      inSession.map((item) => item.sceneDescription),
+      [
+        "Prior session normal photo.",
+        ...[0, 1, 2, 3, 4, 5].map((p) => `Offline shot ${p} in the bedroom.`),
+      ],
+    );
+    assert.ok(inSession.slice(1).every((item) => item.afterLastHistory === true));
+
+    await conversations.publishReply({
+      turnId: returnClaim.work.turn.id,
+      leaseOwner: returnClaim.work.turn.leaseOwner,
+      content: "Glad you liked them!",
+    });
+
+    // 4. Follow-up turn in the new session (history starts at returnMsg): still sees all 6 album shots.
+    const followUpMsg = await conversations.appendUserMessage({
+      content: "Especially the first and last ones!",
+    });
+    const followUpClaim = await conversations.claimNextTurn({
+      owner: `owner-${randomUUID()}`,
+      leaseSeconds: 60,
+    });
+    assert.equal(followUpClaim.kind, "claimed");
+
+    const onFollowUp = await images.getRecentSentImagesForTurn({
+      turnId: followUpClaim.work.turn.id,
+      sinceMessageId: returnMsg.id,
+      lastHistoryMessageId: returnMsg.id,
+      limit: 3,
+    });
+    assert.deepEqual(
+      onFollowUp.map((item) => item.sceneDescription),
+      [0, 1, 2, 3, 4, 5].map((p) => `Offline shot ${p} in the bedroom.`),
+    );
+
+    await conversations.publishReply({
+      turnId: followUpClaim.work.turn.id,
+      leaseOwner: followUpClaim.work.turn.leaseOwner,
+      content: "Haha thank you!",
+    });
+
+    // 5. A later fresh-session return after another turn must NOT include the old offline album.
+    await conversations.appendUserMessage({
+      content: "Hey, back again later!",
+    });
+    const laterClaim = await conversations.claimNextTurn({
+      owner: `owner-${randomUUID()}`,
+      leaseSeconds: 60,
+    });
+    assert.equal(laterClaim.kind, "claimed");
+    const onLaterReturn = await images.getRecentSentImagesForTurn({
+      turnId: laterClaim.work.turn.id,
+      sinceMessageId: null,
+      lastHistoryMessageId: null,
+      limit: 3,
+    });
+    assert.deepEqual(onLaterReturn, []);
+
+    await conversations.publishReply({
+      turnId: laterClaim.work.turn.id,
+      leaseOwner: laterClaim.work.turn.leaseOwner,
+      content: "Hey!",
+    });
+    assert.ok(followUpMsg.id);
   });
 });
