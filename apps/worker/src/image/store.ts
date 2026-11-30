@@ -128,13 +128,16 @@ export interface ImageStore {
   ) => Promise<ReadonlyMap<string, readonly MessageImageRef[]>>;
   /**
    * Recently published photos inside the current session window for a claimed
-   * turn (oldest first, bounded by `limit`), so the chat prompt can report
-   * what images were already sent without adding synthetic assistant turns.
+   * turn (oldest first, bounded by `limit` distinct photo messages), so the
+   * chat prompt can report what images were already sent without adding
+   * synthetic assistant turns. Includes an offline album delivered after the
+   * prior turn even when `sinceMessageId` is null (e.g. a `gone` return) or
+   * sits just after the album at the start of the current session.
    */
   readonly getRecentSentImagesForTurn: (input: {
     readonly turnId: string;
-    readonly sinceMessageId: string;
-    readonly lastHistoryMessageId: string;
+    readonly sinceMessageId: string | null;
+    readonly lastHistoryMessageId: string | null;
     readonly limit: number;
   }) => Promise<readonly RecentSentImage[]>;
 }
@@ -414,45 +417,82 @@ export function createImageStore(pool: PostgresPool): ImageStore {
         thread_order: string;
         after_last_history: boolean;
       }>(
-        `WITH bounds AS (
+        `WITH raw_bounds AS (
            SELECT
              (SELECT t.thread_order FROM conversation_turn AS t WHERE t.id = $1) AS current_order,
+             CASE
+               WHEN $2::uuid IS NULL THEN NULL
+               ELSE (
+                 SELECT COALESCE(t.thread_order, m.thread_order)
+                 FROM conversation_message AS m
+                 LEFT JOIN conversation_turn AS t ON t.id = m.turn_id
+                 WHERE m.id = $2
+               )
+             END AS since_order,
+             CASE
+               WHEN $3::uuid IS NULL THEN NULL
+               ELSE (
+                 SELECT COALESCE(t.thread_order, m.thread_order)
+                 FROM conversation_message AS m
+                 LEFT JOIN conversation_turn AS t ON t.id = m.turn_id
+                 WHERE m.id = $3
+               )
+             END AS last_history_order
+         ),
+         bounds AS (
+           SELECT
+             current_order,
+             since_order,
+             COALESCE(since_order, current_order) AS session_start_order,
+             last_history_order,
              (
-               SELECT COALESCE(t.thread_order, m.thread_order)
-               FROM conversation_message AS m
-               LEFT JOIN conversation_turn AS t ON t.id = m.turn_id
-               WHERE m.id = $2
-             ) AS since_order,
-             (
-               SELECT COALESCE(t.thread_order, m.thread_order)
-               FROM conversation_message AS m
-               LEFT JOIN conversation_turn AS t ON t.id = m.turn_id
-               WHERE m.id = $3
-             ) AS last_history_order
+               SELECT max(t.thread_order)
+               FROM conversation_turn AS t
+               WHERE t.thread_order < COALESCE(since_order, current_order)
+             ) AS prior_turn_order
+           FROM raw_bounds
+         ),
+         recent_messages AS (
+           SELECT DISTINCT
+             m.id,
+             m.thread_order,
+             m.seq,
+             m.created_at AS published_at,
+             (bounds.last_history_order IS NOT NULL AND m.thread_order > bounds.last_history_order)
+               AS after_last_history
+           FROM image_job AS j
+           JOIN conversation_message AS m ON m.id = j.message_id
+           CROSS JOIN bounds
+           WHERE j.status = 'succeeded'
+             AND j.message_id IS NOT NULL
+             AND bounds.current_order IS NOT NULL
+             AND ($2::uuid IS NULL OR bounds.since_order IS NOT NULL)
+             AND m.thread_order < bounds.current_order
+             AND (
+               m.thread_order >= bounds.session_start_order
+               OR (
+                 j.offline_event_id IS NOT NULL
+                 AND m.thread_order > COALESCE(bounds.prior_turn_order, 0)
+               )
+             )
+           ORDER BY m.thread_order DESC, m.seq DESC
+           LIMIT $4
          )
          SELECT j.id, j.turn_id, j.message_id, j.scene_description,
                 j.plan_location, j.plan_time_period, j.plan_pose_category,
                 j.plan_pose_variant_id, j.plan_expression, j.plan_hand_gesture,
                 j.plan_camera_angle, j.plan_intimacy, j.plan_clothing_summary,
-                m.created_at AS published_at,
-                m.thread_order,
-                (bounds.last_history_order IS NOT NULL AND m.thread_order > bounds.last_history_order)
-                  AS after_last_history
-         FROM image_job AS j
-         JOIN conversation_message AS m ON m.id = j.message_id
-         CROSS JOIN bounds
+                rm.published_at,
+                rm.thread_order,
+                rm.after_last_history
+         FROM recent_messages AS rm
+         JOIN image_job AS j ON j.message_id = rm.id
          WHERE j.status = 'succeeded'
-           AND j.message_id IS NOT NULL
-           AND bounds.current_order IS NOT NULL
-           AND bounds.since_order IS NOT NULL
-           AND m.thread_order >= bounds.since_order
-           AND m.thread_order < bounds.current_order
-         ORDER BY m.thread_order DESC, m.seq DESC, j.offline_position DESC NULLS LAST
-         LIMIT $4`,
+         ORDER BY rm.thread_order ASC, rm.seq ASC, j.offline_position ASC NULLS LAST, j.created_at ASC, j.id ASC`,
         [input.turnId, input.sinceMessageId, input.lastHistoryMessageId, input.limit],
       );
       const images: RecentSentImage[] = [];
-      for (const row of [...result.rows].reverse()) {
+      for (const row of result.rows) {
         const stored = row.scene_description?.trim() ?? "";
         const description =
           stored.length > 0

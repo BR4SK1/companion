@@ -387,6 +387,65 @@ describe("recent image prompt context", () => {
     );
   });
 
+  it("groups multi-photo offline albums under one set entry without dropping shots", () => {
+    const rendered = renderRecentImagesContext({
+      images: [
+        {
+          jobId: "job-prev",
+          turnId: "turn-1",
+          messageId: "msg-single",
+          publishedAt: "2026-11-24T17:40:00.000Z",
+          threadOrder: 10,
+          afterLastHistory: false,
+          sceneDescription: "You were sitting on the couch in the living room.",
+        },
+        ...[0, 1, 2, 3].map((position) => ({
+          jobId: `job-off-${position}`,
+          turnId: null,
+          messageId: "msg-album",
+          publishedAt: "2026-11-24T17:58:00.000Z",
+          threadOrder: 15,
+          afterLastHistory: true,
+          sceneDescription: `Offline shot ${position}.`,
+        })),
+      ],
+      now: new Date("2026-11-24T18:00:00.000Z"),
+      lastAssistantTurnId: "turn-2",
+    });
+
+    assert.ok(rendered !== null);
+    assert.match(
+      rendered,
+      /- Earlier photo \(sent 20 minutes ago\): You were sitting on the couch/,
+    );
+    assert.match(
+      rendered,
+      /- Most recent photo set \(4 photos sent together\) \(sent right after your last reply, 2 minutes ago\):\n  1\. Offline shot 0\.\n  2\. Offline shot 1\.\n  3\. Offline shot 2\.\n  4\. Offline shot 3\./,
+    );
+  });
+
+  it("renders an offline album delivered before a new session without claiming it followed a last reply", () => {
+    const rendered = renderRecentImagesContext({
+      images: [0, 1].map((position) => ({
+        jobId: `job-off-${position}`,
+        turnId: null,
+        messageId: "msg-album",
+        publishedAt: "2026-11-24T17:45:00.000Z",
+        threadOrder: 12,
+        afterLastHistory: false,
+        sceneDescription: `Offline shot ${position}.`,
+      })),
+      now: new Date("2026-11-24T18:00:00.000Z"),
+      lastAssistantTurnId: null,
+    });
+
+    assert.ok(rendered !== null);
+    assert.match(
+      rendered,
+      /- Most recent photo set \(2 photos sent together\) \(sent 15 minutes ago\):\n  1\. Offline shot 0\.\n  2\. Offline shot 1\./,
+    );
+  });
+
   it("builds a fallback description from persisted plan columns when scene_description is absent", () => {
     assert.equal(
       fallbackSceneDescription({
