@@ -370,6 +370,7 @@ export function startMemoryRuntime(deps: MemoryRuntimeDeps): MemoryRuntime {
             configuration.prompts["fact_extraction"]!.systemPrompt,
           ),
           callLlm,
+          embeddingClient,
           behavior,
           log,
         },

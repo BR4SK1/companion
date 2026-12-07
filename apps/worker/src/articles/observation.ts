@@ -36,7 +36,15 @@ import { withTransaction, type PostgresPool } from "@companion/postgres";
 
 import { hashArtifact } from "../memory/hashing.ts";
 import { assertCompleteResponse } from "../memory/extraction.ts";
-import { buildObservationDocument } from "../memory/consolidation.ts";
+import {
+  applyMatchedObservationWithEvidence,
+  buildObservationDocument,
+  deduplicateRunObservations,
+  loadActiveCanonicalReferences,
+  reconcileObservationCandidate,
+  type BuiltObservation,
+} from "../memory/consolidation.ts";
+import { getFactsByKeys } from "../memory/facts.ts";
 import { evaluateObservationCandidate, OBSERVATION_POLICY_VERSION } from "../memory/policy.ts";
 import { isValidTimezone, type BehaviorTime } from "../memory/time.ts";
 import { recordMemoryOperation } from "../memory/runtime.ts";
@@ -383,10 +391,89 @@ export async function runArticleObservationConsolidation(
         });
       }
 
+      // Reconcile accepted article observations against existing active
+      // article-sourced canonical rows, accumulate evidence, and collapse
+      // within-run duplicates before writing artifacts.
+      const acceptedDocs = decisions
+        .filter((entry) => entry.accepted)
+        .map((entry) => entry.document);
+      const existingCanonical = acceptedDocs.length > 0
+        ? await loadActiveCanonicalReferences(pool, [assistantSubjectId], "article")
+        : [];
+      const matches = acceptedDocs.map((doc) =>
+        reconcileObservationCandidate(
+          {
+            subject: doc.subject,
+            kind: doc.kind,
+            claim: doc.claim,
+            sourceFactIds: doc.sourceFactIds,
+          },
+          existingCanonical,
+        ),
+      );
+      const allFactsById = new Map(factsById);
+      const missingHistoricalKeys = [
+        ...new Set(
+          matches
+            .filter((match) => match !== null)
+            .flatMap((match) => match.sourceFactIds)
+            .filter((key) => !allFactsById.has(key)),
+        ),
+      ];
+      if (missingHistoricalKeys.length > 0) {
+        const historicalFacts = await getFactsByKeys(pool, missingHistoricalKeys);
+        for (const fact of historicalFacts) {
+          if (
+            fact.turnKey === null &&
+            fact.articleReactionId !== null &&
+            fact.subject === assistantSubjectId
+          ) {
+            allFactsById.set(fact.factKey, fact);
+          }
+        }
+      }
+
+      const runInfo = {
+        runId,
+        observationSetId,
+        factSetId,
+        consolidationVersion: ARTICLE_INTEREST_CONSOLIDATION_PROMPT_VERSION,
+      };
+      const matchedKeys = new Set<string>();
+      const resolvedDocs: BuiltObservation[] = acceptedDocs.map((doc, idx) => {
+        const match = matches[idx] ?? null;
+        if (match === null) return doc;
+        matchedKeys.add(match.observationKey);
+        const compatibleHistoricalKeys = match.sourceFactIds.filter((key) => {
+          const fact = allFactsById.get(key);
+          return (
+            fact !== undefined &&
+            fact.turnKey === null &&
+            fact.articleReactionId !== null &&
+            fact.subject === assistantSubjectId
+          );
+        });
+        return applyMatchedObservationWithEvidence({
+          observation: doc,
+          match: { ...match, kind: "preference" },
+          compatibleHistoricalKeys,
+          factsById: allFactsById,
+          run: runInfo,
+          behavior,
+        });
+      });
+
+      const deduplicatedAccepted = deduplicateRunObservations(
+        resolvedDocs,
+        allFactsById,
+        runInfo,
+        behavior,
+        { matchedKeys },
+      );
+
       // Artifacts: one transaction per artifact, idempotent per (run, key),
       // each fenced by the consolidation claim.
-      for (const decision of decisions.filter((entry) => entry.accepted)) {
-        const observation = decision.document;
+      for (const observation of deduplicatedAccepted) {
         await withTransactionArtifact(pool, observation, observationSetId, runId, claim);
       }
 

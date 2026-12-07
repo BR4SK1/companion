@@ -205,6 +205,28 @@ function claimContentTokens(normalized: string): Set<string> {
   return tokens;
 }
 
+/** Compute content-token Jaccard and overlap ratios between two claims. */
+export function claimTokenOverlap(a: string, b: string): {
+  readonly jaccard: number;
+  readonly overlap: number;
+  readonly minSize: number;
+} {
+  const tokensA = claimContentTokens(normalizeClaimText(a));
+  const tokensB = claimContentTokens(normalizeClaimText(b));
+  const minSize = Math.min(tokensA.size, tokensB.size);
+  if (minSize === 0) return { jaccard: 0, overlap: 0, minSize: 0 };
+  let intersection = 0;
+  for (const token of tokensA) {
+    if (tokensB.has(token)) intersection += 1;
+  }
+  const union = tokensA.size + tokensB.size - intersection;
+  return {
+    jaccard: union === 0 ? 0 : intersection / union,
+    overlap: intersection / minSize,
+    minSize,
+  };
+}
+
 /** Deterministic near-duplicate check for claims belonging to the same subject. */
 export function areClaimsNearDuplicate(a: string, b: string): boolean {
   const normA = normalizeClaimText(a);
@@ -218,17 +240,8 @@ export function areClaimsNearDuplicate(a: string, b: string): boolean {
     return true;
   }
 
-  const tokensA = claimContentTokens(normA);
-  const tokensB = claimContentTokens(normB);
-  const minSize = Math.min(tokensA.size, tokensB.size);
+  const { jaccard, overlap, minSize } = claimTokenOverlap(a, b);
   if (minSize < 3) return false;
-  let intersection = 0;
-  for (const token of tokensA) {
-    if (tokensB.has(token)) intersection += 1;
-  }
-  const union = tokensA.size + tokensB.size - intersection;
-  const jaccard = union === 0 ? 0 : intersection / union;
-  const overlap = intersection / minSize;
   return jaccard >= 0.55 || (minSize >= 4 && overlap >= 0.72);
 }
 

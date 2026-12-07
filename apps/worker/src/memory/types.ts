@@ -143,6 +143,7 @@ export interface ConsolidationItem {
   readonly consequence?: string;
   readonly sourceFactIds: readonly string[];
   readonly contradictionFactIds?: readonly string[];
+  readonly revisesExistingId?: string;
 }
 
 /** One consolidation candidate (accepted artifact), with its evidence. */

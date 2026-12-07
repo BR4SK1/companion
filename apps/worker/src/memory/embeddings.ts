@@ -152,3 +152,51 @@ export function vectorLiteral(vector: readonly number[]): string {
   }
   return `[${vector.join(",")}]`;
 }
+
+/** Parse a pgvector string (`"[0.1,-0.2,...]"`) or numeric array into finite numbers. */
+export function parsePgVector(value: unknown): readonly number[] | null {
+  if (Array.isArray(value)) {
+    if (value.length === 0) return null;
+    const numbers: number[] = [];
+    for (const item of value) {
+      if (typeof item !== "number" || !Number.isFinite(item)) return null;
+      numbers.push(item);
+    }
+    return numbers;
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null;
+  const inner = trimmed.slice(1, -1).trim();
+  if (inner.length === 0) return null;
+  const numbers: number[] = [];
+  for (const part of inner.split(",")) {
+    const parsed = Number(part.trim());
+    if (!Number.isFinite(parsed)) return null;
+    numbers.push(parsed);
+  }
+  return numbers;
+}
+
+/** Compute cosine similarity clamped to `[-1, 1]`, or null for invalid/mismatched vectors. */
+export function cosineSimilarity(
+  a: readonly number[],
+  b: readonly number[],
+): number | null {
+  if (a.length === 0 || a.length !== b.length) return null;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    const va = a[i]!;
+    const vb = b[i]!;
+    if (!Number.isFinite(va) || !Number.isFinite(vb)) return null;
+    dot += va * vb;
+    normA += va * va;
+    normB += vb * vb;
+  }
+  if (normA <= 0 || normB <= 0) return null;
+  const raw = dot / (Math.sqrt(normA) * Math.sqrt(normB));
+  if (!Number.isFinite(raw)) return null;
+  return Math.max(-1, Math.min(1, raw));
+}
