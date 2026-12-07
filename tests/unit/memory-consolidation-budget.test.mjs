@@ -9,10 +9,19 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  applyMatchedObservationWithEvidence,
+  buildObservationDocument,
+  deduplicateRunObservations,
   fitTurnsToConsolidationBudget,
   matchExistingCanonicalObservationKey,
   MAX_OBSERVATION_SOURCE_CHARS,
+  reconcileObservationCandidate,
+  selectExistingObservationsForPrompt,
 } from "../../apps/worker/src/memory/consolidation.ts";
+import {
+  cosineSimilarity,
+  parsePgVector,
+} from "../../apps/worker/src/memory/embeddings.ts";
 import {
   assertCompleteResponse,
   isRetryableFactExtractionError,
@@ -25,6 +34,7 @@ import {
 } from "../../apps/worker/src/memory/errors.ts";
 import {
   buildObservationConsolidationPrompt,
+  parseObservationConsolidationOutput,
   renderFactInput,
 } from "../../apps/worker/src/memory/prompts.ts";
 
@@ -293,7 +303,7 @@ describe("canonical observation identity reconciliation during consolidation", (
     );
   });
 
-  it("never matches across subject or kind boundaries or unrelated observations", () => {
+  it("never matches across subject boundaries or unrelated observations", () => {
     assert.equal(
       matchExistingCanonicalObservationKey(
         {
@@ -324,10 +334,419 @@ describe("canonical observation identity reconciliation during consolidation", (
     const prompt = buildObservationConsolidationPrompt(
       "SYSTEM",
       "FACT BLOCK",
-      "- [user/fact] Existing claim",
+      "- [E1] [user/fact] Existing claim",
     );
     assert.match(prompt.messages[0].content, /EXISTING ACTIVE OBSERVATIONS/);
-    assert.match(prompt.messages[0].content, /Existing claim/);
+    assert.match(prompt.messages[0].content, /revisesExistingId/);
+    assert.match(prompt.messages[0].content, /\[E1\] \[user\/fact\] Existing claim/);
     assert.match(prompt.messages[0].content, /single topic in 1–2 concise sentences/);
+  });
+
+  it("ranks existing observations by relevance + recency reserve with [E#] handles", () => {
+    const refs = [
+      {
+        observationKey: "obs-old-unrelated",
+        subject: "user",
+        kind: "fact",
+        claim: "User learned woodworking during a summer workshop years ago.",
+        sourceFactIds: ["fk-u1"],
+        topics: ["woodworking"],
+        lastObservedAt: new Date("2026-10-01T10:00:00.000Z"),
+        embedding: [0, 0, 1, 0],
+      },
+      {
+        observationKey: "obs-relevant-coffee",
+        subject: "user",
+        kind: "preference",
+        claim: "User prefers single-origin pour-over coffee every afternoon.",
+        sourceFactIds: ["fk-c1"],
+        topics: ["coffee"],
+        lastObservedAt: new Date("2026-10-05T10:00:00.000Z"),
+        embedding: [1, 0, 0, 0],
+      },
+      {
+        observationKey: "obs-newest-reserve",
+        subject: "user",
+        kind: "fact",
+        claim: "User recently adopted an orange tabby cat named Milo.",
+        sourceFactIds: ["fk-p1"],
+        topics: ["pets"],
+        lastObservedAt: new Date("2026-11-28T10:00:00.000Z"),
+        embedding: [0, 1, 0, 0],
+      },
+    ];
+    const selected = selectExistingObservationsForPrompt(
+      refs,
+      [
+        {
+          subject: "user",
+          claim: "User bought light-roast pour-over beans.",
+          topics: ["coffee"],
+          embedding: [0.98, 0, 0.19, 0],
+        },
+      ],
+      { maxChars: 220, recentReserve: 1 },
+    );
+    assert.ok(selected.text.includes("obs-") === false);
+    assert.ok(selected.text.includes("[E1]"));
+    assert.ok(selected.text.includes("[E2]"));
+    assert.equal(selected.handleToReference.size, 2);
+    const chosenKeys = new Set(
+      [...selected.handleToReference.values()].map((ref) => ref.observationKey),
+    );
+    assert.ok(chosenKeys.has("obs-relevant-coffee"));
+    assert.ok(chosenKeys.has("obs-newest-reserve"));
+    assert.ok(!chosenKeys.has("obs-old-unrelated"));
+  });
+
+  it("reconciles candidates by handle, cross-kind lexical match, fact overlap, and semantic similarity", () => {
+    const vecBase = [1, 0, 0, 0];
+    const vecHigh = [0.94, Math.sqrt(1 - 0.94 * 0.94), 0, 0];
+    const vecAssisted = [0.9, Math.sqrt(1 - 0.9 * 0.9), 0, 0];
+    const vecLow = [0.85, Math.sqrt(1 - 0.85 * 0.85), 0, 0];
+    const vecOrthogonal = [0, 1, 0, 0];
+
+    const refs = [
+      {
+        observationKey: "obs-coffee",
+        subject: "user",
+        kind: "preference",
+        claim: "User enjoys brewing pour-over coffee in the morning.",
+        sourceFactIds: ["fk-1", "fk-2", "fk-3", "fk-4"],
+        lastObservedAt: new Date("2026-11-20T12:00:00.000Z"),
+        embedding: vecBase,
+      },
+      {
+        observationKey: "obs-piano",
+        subject: "user",
+        kind: "habit",
+        claim: "User practices jazz scales on the upright piano nightly.",
+        sourceFactIds: ["fk-10", "fk-11"],
+        lastObservedAt: new Date("2026-11-22T12:00:00.000Z"),
+        embedding: vecOrthogonal,
+      },
+    ];
+    const handleMap = new Map([["E1", refs[1]]]);
+
+    // 1. Explicit [E#] handle wins (tolerates lowercase and brackets), rejects cross-subject handle.
+    const handleMatch = reconcileObservationCandidate(
+      {
+        subject: "user",
+        kind: "fact",
+        claim: "Completely new wording about evening keyboard practice.",
+        sourceFactIds: ["fk-90", "fk-91"],
+        revisesExistingId: "[e1]",
+      },
+      refs,
+      { handleToReference: handleMap },
+    );
+    assert.deepEqual(handleMatch, {
+      observationKey: "obs-piano",
+      kind: "habit",
+      sourceFactIds: ["fk-10", "fk-11"],
+      reason: "explicit_handle",
+    });
+    assert.equal(
+      reconcileObservationCandidate(
+        {
+          subject: "assistant",
+          kind: "fact",
+          claim: "Totally unrelated",
+          sourceFactIds: ["fk-92"],
+          revisesExistingId: "E1",
+        },
+        refs,
+        { handleToReference: handleMap },
+      ),
+      null,
+    );
+
+    // 2. Cross-kind lexical near-duplicate matches across kind boundaries.
+    const crossKindLexical = reconcileObservationCandidate(
+      {
+        subject: "user",
+        kind: "habit",
+        claim: "User brews pour-over coffee every morning.",
+        sourceFactIds: ["fk-50", "fk-51"],
+      },
+      refs,
+    );
+    assert.equal(crossKindLexical?.observationKey, "obs-coffee");
+    assert.equal(crossKindLexical?.kind, "preference");
+    assert.equal(crossKindLexical?.reason, "lexical_duplicate");
+
+    // 3. Same-kind >=50% fact overlap matches even without lexical similarity;
+    // cross-kind >=75% overlap requires lexical/semantic confirmation.
+    const sameKindOverlap = reconcileObservationCandidate(
+      {
+        subject: "user",
+        kind: "preference",
+        claim: "Morning beverage ritual has become a daily fixture.",
+        sourceFactIds: ["fk-1", "fk-2"],
+      },
+      refs,
+    );
+    assert.equal(sameKindOverlap?.observationKey, "obs-coffee");
+    assert.equal(sameKindOverlap?.reason, "fact_overlap");
+
+    const crossKindOverlapConfirmed = reconcileObservationCandidate(
+      {
+        subject: "user",
+        kind: "fact",
+        claim: "User improvises jazz progressions and chord voicings on a vintage electric piano after work on weekdays.",
+        sourceFactIds: ["fk-10", "fk-11"],
+      },
+      refs,
+    );
+    assert.equal(crossKindOverlapConfirmed?.observationKey, "obs-piano");
+    assert.equal(crossKindOverlapConfirmed?.reason, "fact_overlap");
+
+    const crossKindOverlapUnrelated = reconcileObservationCandidate(
+      {
+        subject: "user",
+        kind: "fact",
+        claim: "User prefers hiking coastal redwood trails in autumn.",
+        sourceFactIds: ["fk-10", "fk-11"],
+      },
+      refs,
+    );
+    assert.equal(crossKindOverlapUnrelated, null);
+
+    // 4. Semantic vector similarity: >= 0.93 high threshold, >= 0.89 + >= 0.35 token overlap, <= 0.85 rejected.
+    const semanticHigh = reconcileObservationCandidate(
+      {
+        subject: "user",
+        kind: "fact",
+        claim: "Freshly ground manual drip carafe starts his workday.",
+        sourceFactIds: ["fk-70", "fk-71"],
+        embedding: vecHigh,
+      },
+      refs,
+    );
+    assert.equal(semanticHigh?.observationKey, "obs-coffee");
+    assert.equal(semanticHigh?.reason, "semantic_similarity");
+
+    const semanticAssisted = reconcileObservationCandidate(
+      {
+        subject: "user",
+        kind: "fact",
+        claim: "User prefers pour-over extraction methods with ceramic drippers and gooseneck kettles on sunny weekends.",
+        sourceFactIds: ["fk-72", "fk-73"],
+        embedding: vecAssisted,
+      },
+      refs,
+    );
+    assert.equal(semanticAssisted?.observationKey, "obs-coffee");
+    assert.equal(semanticAssisted?.reason, "semantic_similarity");
+
+    const semanticTooLow = reconcileObservationCandidate(
+      {
+        subject: "user",
+        kind: "fact",
+        claim: "User likes espresso blends.",
+        sourceFactIds: ["fk-74", "fk-75"],
+        embedding: vecLow,
+      },
+      refs,
+    );
+    assert.equal(semanticTooLow, null);
+  });
+
+  it("accumulates compatible historical evidence and preserves promotion compatibility", () => {
+    const behavior = { timezone: "UTC", dayStartHour: 4 };
+    const run = {
+      runId: "run-acc",
+      observationSetId: "os-acc",
+      factSetId: "fs-acc",
+      consolidationVersion: "memory-observations-prompt-v10",
+    };
+    const turnDay1a = {
+      ...makeTurn(1),
+      endAt: new Date("2026-11-10T10:00:00.000Z"),
+    };
+    const turnDay1b = {
+      ...makeTurn(2),
+      endAt: new Date("2026-11-10T16:00:00.000Z"),
+    };
+    const turnDay2 = {
+      ...makeTurn(3),
+      endAt: new Date("2026-11-15T12:00:00.000Z"),
+    };
+    const f1 = makeFact(turnDay1a, 1, "User drinks green tea in the afternoon.");
+    const f2 = makeFact(turnDay1b, 1, "User brewed jasmine green tea.");
+    const fHist = makeFact(turnDay2, 1, "User keeps loose-leaf green tea at work.");
+    const factsById = new Map([
+      [f1.factKey, f1],
+      [f2.factKey, f2],
+      [fHist.factKey, fHist],
+    ]);
+
+    const newObs = buildObservationDocument(
+      {
+        subject: "user",
+        kind: "preference",
+        claim: "User drinks loose-leaf green tea regularly.",
+        topics: ["tea"],
+        sourceFactIds: [f1.factKey, f2.factKey],
+        contradictionFactIds: [],
+      },
+      factsById,
+      run,
+      behavior,
+    ).observation;
+
+    // Cross-kind match onto "habit" with historical multi-day fact accumulates evidence & keeps match.kind.
+    const withHistory = applyMatchedObservationWithEvidence({
+      observation: newObs,
+      match: {
+        observationKey: "obs-existing-tea",
+        kind: "habit",
+        sourceFactIds: [fHist.factKey],
+        reason: "lexical_duplicate",
+      },
+      compatibleHistoricalKeys: [fHist.factKey],
+      factsById,
+      run,
+      behavior,
+    });
+    assert.equal(withHistory.observationKey, "obs-existing-tea");
+    assert.equal(withHistory.kind, "habit");
+    assert.equal(withHistory.distinctDayCount, 2);
+    assert.deepEqual(withHistory.sourceFactIds, [f1.factKey, f2.factKey, fHist.factKey]);
+
+    // When historical facts are unavailable (1 day only), falls back to eligible observation.kind while keeping matched key.
+    const withoutHistory = applyMatchedObservationWithEvidence({
+      observation: newObs,
+      match: {
+        observationKey: "obs-existing-tea",
+        kind: "habit",
+        sourceFactIds: [fHist.factKey],
+        reason: "lexical_duplicate",
+      },
+      compatibleHistoricalKeys: [],
+      factsById,
+      run,
+      behavior,
+    });
+    assert.equal(withoutHistory.observationKey, "obs-existing-tea");
+    assert.equal(withoutHistory.kind, "preference");
+    assert.deepEqual(withoutHistory.sourceFactIds, [f1.factKey, f2.factKey]);
+  });
+
+  it("collapses within-run duplicates (lexical and semantic), preferring matched keys", () => {
+    const behavior = { timezone: "UTC", dayStartHour: 4 };
+    const run = {
+      runId: "run-dedup",
+      observationSetId: "os-dedup",
+      factSetId: "fs-dedup",
+      consolidationVersion: "memory-observations-prompt-v10",
+    };
+    const t1 = makeTurn(1);
+    const t2 = makeTurn(2);
+    const t3 = makeTurn(3);
+    const t4 = makeTurn(4);
+    const f1 = makeFact(t1, 1, "Fact one");
+    const f2 = makeFact(t2, 1, "Fact two");
+    const f3 = makeFact(t3, 1, "Fact three");
+    const f4 = makeFact(t4, 1, "Fact four");
+    const factsById = new Map([
+      [f1.factKey, f1],
+      [f2.factKey, f2],
+      [f3.factKey, f3],
+      [f4.factKey, f4],
+    ]);
+
+    const first = buildObservationDocument(
+      {
+        subject: "user",
+        kind: "fact",
+        claim: "User runs five miles around the park lake.",
+        topics: ["running"],
+        sourceFactIds: [f1.factKey, f2.factKey],
+        contradictionFactIds: [],
+      },
+      factsById,
+      run,
+      behavior,
+    ).observation;
+    const secondMatched = {
+      ...buildObservationDocument(
+        {
+          subject: "user",
+          kind: "habit",
+          claim: "User regularly runs 5 miles along the waterfront trail.",
+          topics: ["running"],
+          sourceFactIds: [f3.factKey, f4.factKey],
+          contradictionFactIds: [],
+        },
+        factsById,
+        run,
+        behavior,
+      ).observation,
+      observationKey: "canonical-run-existing",
+    };
+
+    const collapsed = deduplicateRunObservations(
+      [first, secondMatched],
+      factsById,
+      run,
+      behavior,
+      {
+        matchedKeys: new Set(["canonical-run-existing"]),
+        embeddingsByIndex: new Map([
+          [0, [1, 0, 0, 0]],
+          [1, [0.95, Math.sqrt(1 - 0.95 * 0.95), 0, 0]],
+        ]),
+      },
+    );
+    assert.equal(collapsed.length, 1);
+    assert.equal(collapsed[0].observationKey, "canonical-run-existing");
+    assert.equal(collapsed[0].sourceFactIds.length, 4);
+  });
+
+  it("parses optional revisesExistingId in consolidation outputs and handles pgvector math", () => {
+    const parsed = parseObservationConsolidationOutput(
+      JSON.stringify({
+        observations: [
+          {
+            subject: "user",
+            kind: "preference",
+            claim: "User likes chamomile tea before bed.",
+            topics: ["tea"],
+            condition: null,
+            consequence: null,
+            sourceFactIds: ["fk-1", "fk-2"],
+            contradictionFactIds: [],
+            revisesExistingId: " E2 ",
+          },
+          {
+            subject: "user",
+            kind: "fact",
+            claim: "User speaks two languages at home.",
+            topics: ["languages"],
+            condition: null,
+            consequence: null,
+            sourceFactIds: ["fk-3", "fk-4"],
+            contradictionFactIds: [],
+            revisesExistingId: "",
+          },
+        ],
+      }),
+      ["user"],
+    );
+    assert.equal(parsed.observations[0]?.revisesExistingId, "E2");
+    assert.equal(parsed.observations[1]?.revisesExistingId, undefined);
+
+    assert.deepEqual(parsePgVector("[0.25, -0.5, 1]"), [0.25, -0.5, 1]);
+    assert.deepEqual(parsePgVector([1, 0]), [1, 0]);
+    assert.equal(parsePgVector("[]"), null);
+    assert.equal(parsePgVector("[NaN, 1]"), null);
+    assert.equal(parsePgVector("not-a-vector"), null);
+
+    const exact = cosineSimilarity([3, 4], [6, 8]);
+    assert.ok(exact !== null && Math.abs(exact - 1) < 1e-12);
+    assert.equal(cosineSimilarity([1, 0], [0, 1]), 0);
+    assert.equal(cosineSimilarity([1, 0], [1, 0, 0]), null);
+    assert.equal(cosineSimilarity([0, 0], [1, 0]), null);
   });
 });

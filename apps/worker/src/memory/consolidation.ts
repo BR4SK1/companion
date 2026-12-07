@@ -23,6 +23,7 @@ import { assertCompleteResponse } from "./extraction.ts";
 import {
   buildObservationConsolidationPrompt,
   buildObservationConsolidationResponseFormat,
+  existingObservationHandle,
   factGenerationSignature,
   observationGenerationSignature,
   promptContentHash,
@@ -39,13 +40,21 @@ import {
   OBSERVATION_POLICY_VERSION,
 } from "./policy.ts";
 import { selectLastCompletedTurns, sourceFingerprint } from "./source.ts";
-import { getFactsByTurns, getIngestState, updateIngestState } from "./facts.ts";
-import { areClaimsNearDuplicate } from "./recall.ts";
+import { getFactsByKeys, getFactsByTurns, getIngestState, updateIngestState } from "./facts.ts";
+import {
+  cosineSimilarity,
+  EMBEDDING_MAX_INPUTS,
+  parsePgVector,
+  renderEmbeddingInput,
+  type EmbeddingClient,
+} from "./embeddings.ts";
+import { areClaimsNearDuplicate, claimTokenOverlap } from "./recall.ts";
 import { memoryErrorCategory, MemorySourceBudgetError } from "./errors.ts";
 import { behavioralDay, type BehaviorTime } from "./time.ts";
 import type {
   ConsolidationItem,
   MemoryFact,
+  ObservationKind,
   ObservationOmissionReason,
   SourceTurn,
 } from "./types.ts";
@@ -53,8 +62,15 @@ import type {
 const MAX_CLAIM_CHARS = 1_000;
 const MAX_RELATION_CHARS = 500;
 export const MAX_OBSERVATION_SOURCE_CHARS = 100_000;
+const MAX_EXISTING_CANONICAL_LOAD = 2_000;
 const MAX_EXISTING_OBSERVATIONS_CHARS = 16_000;
+const RECENT_EXISTING_RESERVE = 15;
+const MAX_MERGED_SOURCE_FACT_IDS = 256;
 const EXISTING_FACT_OVERLAP_THRESHOLD = 0.5;
+const CROSS_KIND_FACT_OVERLAP_THRESHOLD = 0.75;
+const SEMANTIC_DUPLICATE_SIMILARITY_HIGH = 0.93;
+const SEMANTIC_DUPLICATE_SIMILARITY_ASSISTED = 0.89;
+const SEMANTIC_DUPLICATE_MIN_TOKEN_OVERLAP = 0.35;
 
 export interface ExistingCanonicalReference {
   readonly observationKey: string;
@@ -63,96 +79,349 @@ export interface ExistingCanonicalReference {
   readonly claim: string;
   readonly sourceFactIds: readonly string[];
   readonly lastObservedAt: Date;
+  readonly topics?: readonly string[];
+  readonly embedding?: readonly number[] | null;
+}
+
+export interface MatchedCanonicalObservation {
+  readonly observationKey: string;
+  readonly kind: ObservationKind;
+  readonly sourceFactIds: readonly string[];
+  readonly reason:
+    | "explicit_handle"
+    | "lexical_duplicate"
+    | "fact_overlap"
+    | "semantic_similarity";
+}
+
+function formatReferenceLine(
+  handle: string,
+  obs: Pick<ExistingCanonicalReference, "subject" | "kind" | "claim">,
+): string {
+  return `- [${handle}] [${obs.subject}/${obs.kind}] ${obs.claim.replace(/\s+/g, " ").trim()}`;
 }
 
 /**
- * Match a consolidated observation candidate to an already-active canonical
- * observation of the same `(subject, kind)` when either their claim text is a
- * near-duplicate or at least half of the candidate's supporting facts already
- * belong to that existing canonical observation. Reusing the existing
- * `observationKey` lets promotion revise the canonical row in place instead of
- * minting duplicate canonical identities on every consolidation window.
+ * Select and format active canonical observations for the consolidation prompt.
+ * Scores all loaded observations against the current batch of facts (using
+ * vector cosine similarity when available, lexical token overlap, and topic
+ * overlap), reserves space for the most recent active observations, and tags
+ * each selected row with an `[E#]` handle so the model can mark updates cleanly.
  */
-export function matchExistingCanonicalObservationKey(
+export function selectExistingObservationsForPrompt(
+  existing: readonly ExistingCanonicalReference[],
+  batchFacts: readonly {
+    readonly subject: string;
+    readonly claim: string;
+    readonly topics?: readonly string[];
+    readonly embedding?: readonly number[] | null;
+  }[],
+  options: { readonly maxChars?: number; readonly recentReserve?: number } = {},
+): {
+  readonly text: string;
+  readonly handleToReference: ReadonlyMap<string, ExistingCanonicalReference>;
+} {
+  const maxChars = options.maxChars ?? MAX_EXISTING_OBSERVATIONS_CHARS;
+  const recentReserve = options.recentReserve ?? RECENT_EXISTING_RESERVE;
+  if (existing.length === 0 || maxChars <= 0) {
+    return { text: "", handleToReference: new Map() };
+  }
+
+  const factsBySubject = new Map<string, typeof batchFacts[number][]>();
+  const topicsBySubject = new Map<string, Set<string>>();
+  for (const fact of batchFacts) {
+    const list = factsBySubject.get(fact.subject) ?? [];
+    list.push(fact);
+    factsBySubject.set(fact.subject, list);
+
+    let topicSet = topicsBySubject.get(fact.subject);
+    if (topicSet === undefined) {
+      topicSet = new Set<string>();
+      topicsBySubject.set(fact.subject, topicSet);
+    }
+    for (const topic of fact.topics ?? []) {
+      const normalized = topic.trim().toLowerCase();
+      if (normalized.length > 0) topicSet.add(normalized);
+    }
+  }
+
+  const scored = existing.map((obs) => {
+    const subjectFacts = factsBySubject.get(obs.subject) ?? [];
+    const subjectTopics = topicsBySubject.get(obs.subject);
+    let maxCos = 0;
+    let maxLex = 0;
+    for (const fact of subjectFacts) {
+      if (obs.embedding != null && fact.embedding != null) {
+        const sim = cosineSimilarity(obs.embedding, fact.embedding);
+        if (sim !== null && sim > maxCos) maxCos = sim;
+      }
+      const { overlap } = claimTokenOverlap(obs.claim, fact.claim);
+      if (overlap > maxLex) maxLex = overlap;
+    }
+    let sharedTopics = 0;
+    if (subjectTopics !== undefined && obs.topics !== undefined) {
+      for (const topic of obs.topics) {
+        if (subjectTopics.has(topic.trim().toLowerCase())) sharedTopics += 1;
+      }
+    }
+    const topicBoost = Math.min(0.45, sharedTopics * 0.15);
+    return { obs, score: maxCos + maxLex + topicBoost };
+  });
+
+  const byRecency = [...scored].sort(
+    (a, b) =>
+      b.obs.lastObservedAt.getTime() - a.obs.lastObservedAt.getTime() ||
+      a.obs.observationKey.localeCompare(b.obs.observationKey),
+  );
+  const recentCandidates = byRecency.slice(0, recentReserve).map((entry) => entry.obs);
+
+  const relevant = scored
+    .filter((entry) => entry.score > 0)
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.obs.lastObservedAt.getTime() - a.obs.lastObservedAt.getTime() ||
+        a.obs.observationKey.localeCompare(b.obs.observationKey),
+    )
+    .map((entry) => entry.obs);
+
+  const rest = byRecency.map((entry) => entry.obs);
+
+  // Reserve a bounded portion of the budget so newest active rows are not
+  // crowded out by dense cosine scores across a large observation set.
+  const recentReserveBudget =
+    recentReserve > 0 && relevant.length > 0
+      ? Math.floor(maxChars * 0.35)
+      : 0;
+  const reservedRecent: ExistingCanonicalReference[] = [];
+  let reservedRecentChars = 0;
+  for (const obs of recentCandidates) {
+    const lineLen = formatReferenceLine("E999", obs).length;
+    const next = reservedRecent.length === 0 ? lineLen : reservedRecentChars + 1 + lineLen;
+    if (next > recentReserveBudget) break;
+    reservedRecent.push(obs);
+    reservedRecentChars = next;
+  }
+
+  const chosen: ExistingCanonicalReference[] = [];
+  const chosenKeys = new Set<string>();
+  let usedChars = 0;
+
+  const tryAdd = (obs: ExistingCanonicalReference, budgetCap: number): boolean => {
+    if (chosenKeys.has(obs.observationKey)) return false;
+    const handle = existingObservationHandle(chosen.length);
+    const lineLen = formatReferenceLine(handle, obs).length;
+    const nextUsed = chosen.length === 0 ? lineLen : usedChars + 1 + lineLen;
+    if (nextUsed > budgetCap) return false;
+    chosen.push(obs);
+    chosenKeys.add(obs.observationKey);
+    usedChars = nextUsed;
+    return true;
+  };
+
+  const relevantInitialCap = Math.max(0, maxChars - reservedRecentChars);
+  for (const obs of relevant) {
+    tryAdd(obs, relevantInitialCap);
+  }
+  for (const obs of reservedRecent) {
+    tryAdd(obs, maxChars);
+  }
+  for (const obs of relevant) {
+    tryAdd(obs, maxChars);
+  }
+  for (const obs of rest) {
+    tryAdd(obs, maxChars);
+  }
+
+  const handleToReference = new Map<string, ExistingCanonicalReference>();
+  const lines: string[] = [];
+  for (const [index, obs] of chosen.entries()) {
+    const handle = existingObservationHandle(index);
+    handleToReference.set(handle, obs);
+    lines.push(formatReferenceLine(handle, obs));
+  }
+
+  return { text: lines.join("\n"), handleToReference };
+}
+
+/**
+ * Reconcile a consolidated observation candidate against active canonical
+ * observations of the same subject (across observation kinds). Priority:
+ * 1) explicit `[E#]` handle returned by the LLM (`revisesExistingId`),
+ * 2) lexical near-duplicate claim,
+ * 3) source-fact overlap (same-kind >= 50%, or cross-kind >= 75% confirmed by
+ *    lexical/semantic similarity),
+ * 4) high semantic vector similarity.
+ */
+export function reconcileObservationCandidate(
   candidate: {
     readonly subject: string;
-    readonly kind: string;
+    readonly kind: ObservationKind;
     readonly claim: string;
     readonly sourceFactIds: readonly string[];
+    readonly revisesExistingId?: string;
+    readonly embedding?: readonly number[] | null;
   },
   existing: readonly ExistingCanonicalReference[],
-): string | null {
+  options?: {
+    readonly handleToReference?: ReadonlyMap<string, ExistingCanonicalReference>;
+  },
+): MatchedCanonicalObservation | null {
+  const rawHandle = candidate.revisesExistingId
+    ?.trim()
+    .replace(/^\[|\]$/g, "")
+    .trim()
+    .toUpperCase();
+  if (rawHandle && options?.handleToReference !== undefined) {
+    const referenced = options.handleToReference.get(rawHandle);
+    if (referenced !== undefined && referenced.subject === candidate.subject) {
+      return {
+        observationKey: referenced.observationKey,
+        kind: referenced.kind as ObservationKind,
+        sourceFactIds: referenced.sourceFactIds,
+        reason: "explicit_handle",
+      };
+    }
+  }
+
   const candidateFactSet = new Set(candidate.sourceFactIds);
-  let bestKey: string | null = null;
-  let bestScore = 0;
+  let bestMatch: MatchedCanonicalObservation | null = null;
+  let bestScore = -1;
 
   for (const current of existing) {
-    if (current.subject !== candidate.subject || current.kind !== candidate.kind) {
-      continue;
-    }
+    if (current.subject !== candidate.subject) continue;
+
+    const sameKind = current.kind === candidate.kind;
+    const textMatch = areClaimsNearDuplicate(candidate.claim, current.claim);
     let overlapCount = 0;
     for (const factKey of current.sourceFactIds) {
       if (candidateFactSet.has(factKey)) overlapCount += 1;
     }
-    const overlapRatio =
+    const candidateOverlap =
       candidateFactSet.size > 0 ? overlapCount / candidateFactSet.size : 0;
-    const textMatch = areClaimsNearDuplicate(candidate.claim, current.claim);
-    if (!textMatch && overlapRatio < EXISTING_FACT_OVERLAP_THRESHOLD) {
-      continue;
+    const minFactCount = Math.min(candidateFactSet.size, current.sourceFactIds.length);
+    const minOverlap = minFactCount > 0 ? overlapCount / minFactCount : 0;
+    const tokenStats = claimTokenOverlap(candidate.claim, current.claim);
+    const vecSim =
+      candidate.embedding != null && current.embedding != null
+        ? cosineSimilarity(candidate.embedding, current.embedding)
+        : null;
+
+    let reason: MatchedCanonicalObservation["reason"] | null = null;
+    let score = -1;
+
+    if (textMatch) {
+      reason = "lexical_duplicate";
+      score = 4 + (sameKind ? 0.2 : 0) + candidateOverlap + (vecSim ?? 0);
+    } else if (sameKind && candidateOverlap >= EXISTING_FACT_OVERLAP_THRESHOLD) {
+      reason = "fact_overlap";
+      score = 2 + candidateOverlap + (vecSim ?? 0);
+    } else if (
+      !sameKind &&
+      Math.max(candidateOverlap, minOverlap) >= CROSS_KIND_FACT_OVERLAP_THRESHOLD &&
+      (tokenStats.overlap >= SEMANTIC_DUPLICATE_MIN_TOKEN_OVERLAP ||
+        (vecSim !== null && vecSim >= 0.88))
+    ) {
+      reason = "fact_overlap";
+      score = 2 + Math.max(candidateOverlap, minOverlap) + (vecSim ?? 0);
+    } else if (
+      vecSim !== null &&
+      (vecSim >= SEMANTIC_DUPLICATE_SIMILARITY_HIGH ||
+        (vecSim >= SEMANTIC_DUPLICATE_SIMILARITY_ASSISTED &&
+          tokenStats.overlap >= SEMANTIC_DUPLICATE_MIN_TOKEN_OVERLAP))
+    ) {
+      reason = "semantic_similarity";
+      score = 3 + (sameKind ? 0.2 : 0) + vecSim;
     }
-    const matchScore = (textMatch ? 1 : 0) + overlapRatio;
-    if (matchScore > bestScore) {
-      bestScore = matchScore;
-      bestKey = current.observationKey;
+
+    if (reason !== null && score > bestScore) {
+      bestScore = score;
+      bestMatch = {
+        observationKey: current.observationKey,
+        kind: current.kind as ObservationKind,
+        sourceFactIds: current.sourceFactIds,
+        reason,
+      };
     }
   }
-  return bestKey;
+
+  return bestMatch;
 }
 
-function renderExistingObservationsForPrompt(
+/**
+ * Match a consolidated observation candidate to an already-active canonical
+ * observation of the same `subject`. Kept as a key-returning wrapper over
+ * `reconcileObservationCandidate`.
+ */
+export function matchExistingCanonicalObservationKey(
+  candidate: {
+    readonly subject: string;
+    readonly kind: ObservationKind;
+    readonly claim: string;
+    readonly sourceFactIds: readonly string[];
+    readonly revisesExistingId?: string;
+    readonly embedding?: readonly number[] | null;
+  },
   existing: readonly ExistingCanonicalReference[],
-  maxChars: number = MAX_EXISTING_OBSERVATIONS_CHARS,
-): string {
-  if (existing.length === 0) return "";
-  const lines: string[] = [];
-  let used = 0;
-  for (const obs of existing) {
-    const line = `- [${obs.subject}/${obs.kind}] ${obs.claim.replace(/\s+/g, " ").trim()}`;
-    const nextUsed = used === 0 ? line.length : used + 1 + line.length;
-    if (nextUsed > maxChars) break;
-    lines.push(line);
-    used = nextUsed;
-  }
-  return lines.join("\n");
+): string | null {
+  return reconcileObservationCandidate(candidate, existing)?.observationKey ?? null;
 }
 
-async function loadActiveCanonicalReferences(
+export async function loadActiveCanonicalReferences(
   pool: PostgresPool,
   subjects: readonly string[],
+  sourceFilter: "conversation" | "article" = "conversation",
 ): Promise<ExistingCanonicalReference[]> {
   if (subjects.length === 0) return [];
+  const regclass = await pool.query<{ exists: boolean }>(
+    `SELECT to_regclass('public.memory_semantic_embedding') IS NOT NULL AS exists`,
+  );
+  const hasVectors = regclass.rows[0]?.exists === true;
+  const turnFilter =
+    sourceFilter === "article"
+      ? "o.distinct_turn_count = 0"
+      : "o.distinct_turn_count > 0";
+
   const result = await pool.query<{
     observation_key: string;
     subject_id: string;
     kind: string;
     claim: string;
+    topics: string[];
     source_fact_keys: string[];
     last_observed_at: Date;
+    embedding_text: string | null;
   }>(
-    `SELECT observation_key, subject_id, kind, claim, source_fact_keys, last_observed_at
-     FROM memory_canonical_observation
-     WHERE status = 'active' AND subject_id = ANY($1::text[])
-     ORDER BY last_observed_at DESC, canonical_observation_id
-     LIMIT 200`,
-    [subjects],
+    hasVectors
+      ? `SELECT o.observation_key, o.subject_id, o.kind, o.claim, o.topics,
+                o.source_fact_keys, o.last_observed_at, e.embedding::text AS embedding_text
+         FROM memory_canonical_observation o
+         LEFT JOIN memory_semantic_embedding e
+           ON e.canonical_observation_id = o.canonical_observation_id
+         WHERE o.status = 'active'
+           AND o.subject_id = ANY($1::text[])
+           AND ${turnFilter}
+         ORDER BY o.last_observed_at DESC, o.canonical_observation_id
+         LIMIT $2`
+      : `SELECT o.observation_key, o.subject_id, o.kind, o.claim, o.topics,
+                o.source_fact_keys, o.last_observed_at, NULL::text AS embedding_text
+         FROM memory_canonical_observation o
+         WHERE o.status = 'active'
+           AND o.subject_id = ANY($1::text[])
+           AND ${turnFilter}
+         ORDER BY o.last_observed_at DESC, o.canonical_observation_id
+         LIMIT $2`,
+    [subjects, MAX_EXISTING_CANONICAL_LOAD],
   );
   return result.rows.map((row) => ({
     observationKey: row.observation_key,
     subject: row.subject_id,
     kind: row.kind,
     claim: row.claim,
+    topics: row.topics,
     sourceFactIds: row.source_fact_keys,
     lastObservedAt: row.last_observed_at,
+    embedding: parsePgVector(row.embedding_text),
   }));
 }
 
@@ -274,6 +543,8 @@ export interface ConsolidationDeps {
    *  run reads (the fact-set artifact identity binds to it). */
   readonly factExtractionPromptContentHash: string;
   readonly callLlm: MemoryLlmCaller;
+  /** Optional embedding client for semantic candidate deduplication (fail-open). */
+  readonly embeddingClient?: EmbeddingClient;
   /** The behavioral-day boundary (provisioned configuration). */
   readonly behavior: BehaviorTime;
   readonly log?: (message: string) => void;
@@ -431,6 +702,239 @@ export function buildObservationDocument(
       evidenceStrength: evidenceStrength(item, supportFacts, behavior),
     },
   };
+}
+
+export type BuiltObservation = ReturnType<typeof buildObservationDocument>["observation"];
+
+/**
+ * Union new source fact keys with historical source fact keys (excluding any
+ * contradiction keys), keeping all new keys and filling remaining capacity up
+ * to `maxIds` with the newest historical facts.
+ */
+export function mergeAccumulatedSourceFactIds(
+  primaryFactIds: readonly string[],
+  historicalFactIds: readonly string[],
+  contradictionFactIds: readonly string[],
+  factsById: ReadonlyMap<string, MemoryFact>,
+  maxIds: number = MAX_MERGED_SOURCE_FACT_IDS,
+): string[] {
+  const excluded = new Set(contradictionFactIds);
+  const keptPrimary: string[] = [];
+  const seen = new Set<string>();
+  for (const key of primaryFactIds) {
+    if (excluded.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    keptPrimary.push(key);
+  }
+  if (keptPrimary.length >= maxIds) {
+    return keptPrimary.slice(0, maxIds);
+  }
+  const remaining = maxIds - keptPrimary.length;
+  const candidates: Array<{ key: string; observedAtMs: number }> = [];
+  for (const key of historicalFactIds) {
+    if (excluded.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    const fact = factsById.get(key);
+    if (fact === undefined) continue;
+    candidates.push({ key, observedAtMs: fact.observedAt.getTime() });
+  }
+  candidates.sort((a, b) => b.observedAtMs - a.observedAtMs || a.key.localeCompare(b.key));
+  return [...keptPrimary, ...candidates.slice(0, remaining).map((c) => c.key)];
+}
+
+/**
+ * Rebuild a matched observation using the existing canonical `observationKey`
+ * and `kind`, merging compatible historical source facts up to the promotion
+ * cap while falling back to the new run's facts if merging would fail policy.
+ */
+export function applyMatchedObservationWithEvidence(input: {
+  readonly observation: BuiltObservation;
+  readonly match: MatchedCanonicalObservation;
+  readonly compatibleHistoricalKeys: readonly string[];
+  readonly factsById: ReadonlyMap<string, MemoryFact>;
+  readonly run: {
+    readonly runId: string;
+    readonly observationSetId: string;
+    readonly factSetId: string;
+    readonly consolidationVersion: string;
+  };
+  readonly behavior: BehaviorTime;
+}): BuiltObservation {
+  const { observation, match, compatibleHistoricalKeys, factsById, run, behavior } = input;
+  const mergedSourceIds = mergeAccumulatedSourceFactIds(
+    observation.sourceFactIds,
+    compatibleHistoricalKeys,
+    observation.contradictionFactIds,
+    factsById,
+  );
+
+  const rebuildWith = (
+    sourceIds: readonly string[],
+    kind: ObservationKind,
+  ): BuiltObservation => {
+    const rebuilt = buildObservationDocument(
+      {
+        subject: observation.subject,
+        kind,
+        claim: observation.claim,
+        topics: observation.topics,
+        ...(observation.condition !== undefined ? { condition: observation.condition } : {}),
+        ...(observation.consequence !== undefined
+          ? { consequence: observation.consequence }
+          : {}),
+        sourceFactIds: sourceIds,
+        contradictionFactIds: observation.contradictionFactIds,
+      },
+      factsById,
+      run,
+      behavior,
+    ).observation;
+    return { ...rebuilt, observationKey: match.observationKey };
+  };
+
+  const isPromotionCompatible = (candidate: BuiltObservation): boolean => {
+    const check = evaluateObservationCandidate(
+      {
+        subject: candidate.subject,
+        kind: candidate.kind,
+        claim: candidate.claim,
+        topics: candidate.topics,
+        ...(candidate.condition !== undefined ? { condition: candidate.condition } : {}),
+        ...(candidate.consequence !== undefined ? { consequence: candidate.consequence } : {}),
+        sourceFactIds: candidate.sourceFactIds,
+        contradictionFactIds: candidate.contradictionFactIds,
+      },
+      factsById,
+    );
+    if (!check.eligible) return false;
+    if (
+      (candidate.kind === "habit" || candidate.kind === "conditional_pattern") &&
+      candidate.distinctDayCount < 2
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const attempts: ReadonlyArray<readonly [readonly string[], ObservationKind]> = [
+    [mergedSourceIds, match.kind],
+    [observation.sourceFactIds, match.kind],
+    [mergedSourceIds, observation.kind],
+  ];
+  for (const [sourceIds, kind] of attempts) {
+    const candidate = rebuildWith(sourceIds, kind);
+    if (isPromotionCompatible(candidate)) {
+      return candidate;
+    }
+  }
+  return rebuildWith(observation.sourceFactIds, observation.kind);
+}
+
+/**
+ * Collapse duplicate observations produced within the same consolidation run
+ * (identical `observationKey` or same-subject lexical/semantic near-duplicates),
+ * preserving matched canonical keys and unioning evidence.
+ */
+export function deduplicateRunObservations(
+  observations: readonly BuiltObservation[],
+  factsById: ReadonlyMap<string, MemoryFact>,
+  run: { runId: string; observationSetId: string; factSetId: string; consolidationVersion: string },
+  behavior: BehaviorTime,
+  options?: {
+    readonly embeddingsByIndex?: ReadonlyMap<number, readonly number[]>;
+    readonly matchedKeys?: ReadonlySet<string>;
+  },
+): BuiltObservation[] {
+  interface Cluster {
+    winner: BuiltObservation;
+    winnerMatched: boolean;
+    winnerEmbedding: readonly number[] | undefined;
+    merged: boolean;
+    sourceFactIds: string[];
+  }
+  const clusters: Cluster[] = [];
+
+  for (let i = 0; i < observations.length; i += 1) {
+    const item = observations[i]!;
+    const itemVec = options?.embeddingsByIndex?.get(i);
+    const itemMatched = options?.matchedKeys?.has(item.observationKey) ?? false;
+
+    const matchCluster = clusters.find((cluster) => {
+      if (cluster.winner.observationKey === item.observationKey) return true;
+      if (cluster.winner.subject !== item.subject) return false;
+      if (areClaimsNearDuplicate(cluster.winner.claim, item.claim)) return true;
+      if (itemVec !== undefined && cluster.winnerEmbedding !== undefined) {
+        const sim = cosineSimilarity(itemVec, cluster.winnerEmbedding);
+        if (
+          sim !== null &&
+          (sim >= SEMANTIC_DUPLICATE_SIMILARITY_HIGH ||
+            (sim >= SEMANTIC_DUPLICATE_SIMILARITY_ASSISTED &&
+              claimTokenOverlap(cluster.winner.claim, item.claim).overlap >=
+                SEMANTIC_DUPLICATE_MIN_TOKEN_OVERLAP))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    });
+
+    if (matchCluster === undefined) {
+      clusters.push({
+        winner: item,
+        winnerMatched: itemMatched,
+        winnerEmbedding: itemVec,
+        merged: false,
+        sourceFactIds: [...item.sourceFactIds],
+      });
+      continue;
+    }
+
+    const itemBeatsWinner =
+      itemMatched !== matchCluster.winnerMatched
+        ? itemMatched
+        : item.supportCount !== matchCluster.winner.supportCount
+          ? item.supportCount > matchCluster.winner.supportCount
+          : item.lastObservedAt.getTime() > matchCluster.winner.lastObservedAt.getTime();
+
+    if (itemBeatsWinner) {
+      matchCluster.winner = item;
+      matchCluster.winnerMatched = itemMatched;
+      if (itemVec !== undefined) matchCluster.winnerEmbedding = itemVec;
+    }
+
+    const mergedSet = new Set(matchCluster.sourceFactIds);
+    for (const factKey of item.sourceFactIds) mergedSet.add(factKey);
+    matchCluster.sourceFactIds = [...mergedSet];
+    matchCluster.merged = true;
+  }
+
+  return clusters.map((cluster) => {
+    if (!cluster.merged) return cluster.winner;
+    const mergedIds = mergeAccumulatedSourceFactIds(
+      cluster.winner.sourceFactIds,
+      cluster.sourceFactIds,
+      cluster.winner.contradictionFactIds,
+      factsById,
+    );
+    const rebuilt = buildObservationDocument(
+      {
+        subject: cluster.winner.subject,
+        kind: cluster.winner.kind,
+        claim: cluster.winner.claim,
+        topics: cluster.winner.topics,
+        ...(cluster.winner.condition !== undefined ? { condition: cluster.winner.condition } : {}),
+        ...(cluster.winner.consequence !== undefined
+          ? { consequence: cluster.winner.consequence }
+          : {}),
+        sourceFactIds: mergedIds,
+        contradictionFactIds: cluster.winner.contradictionFactIds,
+      },
+      factsById,
+      run,
+      behavior,
+    ).observation;
+    return { ...rebuilt, observationKey: cluster.winner.observationKey };
+  });
 }
 
 /** Distinct behavioral days among the support facts' observed times. */
@@ -637,12 +1141,34 @@ async function consolidateObservations(
       `Observation source is ${source.length} characters; reduce the bounded selector (limit ${MAX_OBSERVATION_SOURCE_CHARS})`,
     );
   }
-  const existingCanonical = await loadActiveCanonicalReferences(pool, deps.subjects);
-  const existingSummary = renderExistingObservationsForPrompt(existingCanonical);
+  const existingCanonical = await loadActiveCanonicalReferences(pool, deps.subjects, "conversation");
+  const factEmbeddingsById = new Map<string, readonly number[]>();
+  if (turnFacts.length > 0 && existingCanonical.some((ref) => ref.embedding != null)) {
+    const embResult = await pool.query<{ fact_id: string; embedding_text: string }>(
+      `SELECT fact_id, embedding::text AS embedding_text
+       FROM memory_semantic_embedding
+       WHERE fact_id = ANY($1::uuid[])
+         AND embedding IS NOT NULL`,
+      [turnFacts.map((fact) => fact.id)],
+    );
+    for (const row of embResult.rows) {
+      const parsed = parsePgVector(row.embedding_text);
+      if (parsed !== null) factEmbeddingsById.set(row.fact_id, parsed);
+    }
+  }
+  const selectedExisting = selectExistingObservationsForPrompt(
+    existingCanonical,
+    turnFacts.map((fact) => ({
+      subject: fact.subject,
+      claim: fact.claim,
+      topics: fact.topics,
+      embedding: factEmbeddingsById.get(fact.id) ?? null,
+    })),
+  );
   const prompt = buildObservationConsolidationPrompt(
     deps.systemPrompt,
     source,
-    existingSummary || undefined,
+    selectedExisting.text || undefined,
   );
   const result = await deps.callLlm({
     systemPrompt: prompt.systemPrompt,
@@ -655,6 +1181,12 @@ async function consolidateObservations(
 
   const output = parseObservationConsolidationOutput(result.text, deps.subjects);
   const factsById = new Map(facts.map((fact) => [factIdentifier(fact), fact]));
+  const runInfo = {
+    runId: input.runId,
+    observationSetId: input.observationSetId,
+    factSetId: input.factSetId,
+    consolidationVersion: input.consolidationVersion,
+  };
   const observationCandidates = output.observations.map((item) => {
     const allIds = [...item.sourceFactIds, ...(item.contradictionFactIds ?? [])];
     if (new Set(allIds).size !== allIds.length) {
@@ -669,23 +1201,25 @@ async function consolidateObservations(
         );
       }
     }
-    return buildObservationDocument(item, factsById, {
-      runId: input.runId,
-      observationSetId: input.observationSetId,
-      factSetId: input.factSetId,
-      consolidationVersion: input.consolidationVersion,
-    }, deps.behavior).observation;
+    return {
+      observation: buildObservationDocument(item, factsById, runInfo, deps.behavior).observation,
+      revisesExistingId: item.revisesExistingId,
+    };
   });
 
   // Policy filter: accepted candidates become artifacts; rejected candidates
   // are recorded as omissions with their reasons.
   const omissionReasonCounts = new Map<ObservationOmissionReason, number>();
-  const accepted: ReturnType<typeof buildObservationDocument>["observation"][] = [];
+  const accepted: Array<{
+    readonly observation: BuiltObservation;
+    readonly revisesExistingId?: string;
+  }> = [];
   const omissions: Array<{
-    observation: ReturnType<typeof buildObservationDocument>["observation"];
+    observation: BuiltObservation;
     reason: ObservationOmissionReason;
   }> = [];
-  for (const observation of observationCandidates) {
+  for (const candidate of observationCandidates) {
+    const { observation } = candidate;
     const decision = evaluateObservationCandidate(
       {
         subject: observation.subject,
@@ -702,7 +1236,7 @@ async function consolidateObservations(
       factsById,
     );
     if (decision.eligible) {
-      accepted.push(observation);
+      accepted.push(candidate);
       continue;
     }
     if (decision.reason !== undefined) {
@@ -715,30 +1249,119 @@ async function consolidateObservations(
   }
 
   // Reconcile accepted observations against already-active canonical
-  // observations so reworded summaries of the same memory revise in place
-  // instead of creating duplicate canonical rows. When multiple candidates in
-  // one run map to the same canonical identity, retain the stronger/more
-  // supported artifact so promotion never sees duplicate identities.
-  const deduplicatedByKey = new Map<
-    string,
-    ReturnType<typeof buildObservationDocument>["observation"]
-  >();
-  for (const observation of accepted) {
-    const matchedKey = matchExistingCanonicalObservationKey(observation, existingCanonical);
-    const resolved = matchedKey !== null
-      ? { ...observation, observationKey: matchedKey }
-      : observation;
-    const prior = deduplicatedByKey.get(resolved.observationKey);
-    if (
-      prior === undefined ||
-      resolved.supportCount > prior.supportCount ||
-      (resolved.supportCount === prior.supportCount &&
-        resolved.lastObservedAt.getTime() > prior.lastObservedAt.getTime())
-    ) {
-      deduplicatedByKey.set(resolved.observationKey, resolved);
+  // observations (explicit [E#] handle, lexical duplicate, fact overlap, then
+  // optional fail-open semantic similarity), accumulate source evidence on
+  // revisions, and deduplicate within the run.
+  const matches: Array<MatchedCanonicalObservation | null> = accepted.map((entry) =>
+    reconcileObservationCandidate(
+      {
+        subject: entry.observation.subject,
+        kind: entry.observation.kind,
+        claim: entry.observation.claim,
+        sourceFactIds: entry.observation.sourceFactIds,
+        ...(entry.revisesExistingId !== undefined
+          ? { revisesExistingId: entry.revisesExistingId }
+          : {}),
+      },
+      existingCanonical,
+      { handleToReference: selectedExisting.handleToReference },
+    ),
+  );
+
+  const candidateEmbeddingsByIndex = new Map<number, readonly number[]>();
+  const unmatchedIndices = matches
+    .map((match, idx) => (match === null ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  if (
+    unmatchedIndices.length > 0 &&
+    deps.embeddingClient !== undefined &&
+    !deps.embeddingClient.busy &&
+    existingCanonical.some((ref) => ref.embedding != null)
+  ) {
+    for (let offset = 0; offset < unmatchedIndices.length; offset += EMBEDDING_MAX_INPUTS) {
+      const batchIndices = unmatchedIndices.slice(offset, offset + EMBEDDING_MAX_INPUTS);
+      const texts = batchIndices.map((idx) => {
+        const obs = accepted[idx]!.observation;
+        return renderEmbeddingInput({
+          claim: obs.claim,
+          condition: obs.condition,
+          consequence: obs.consequence,
+        });
+      });
+      try {
+        const vectors = await deps.embeddingClient.embed(texts, "document");
+        for (let k = 0; k < batchIndices.length; k += 1) {
+          const idx = batchIndices[k]!;
+          const vector = vectors[k];
+          if (vector === undefined) continue;
+          candidateEmbeddingsByIndex.set(idx, vector);
+          const obs = accepted[idx]!.observation;
+          matches[idx] = reconcileObservationCandidate(
+            {
+              subject: obs.subject,
+              kind: obs.kind,
+              claim: obs.claim,
+              sourceFactIds: obs.sourceFactIds,
+              embedding: vector,
+            },
+            existingCanonical,
+          );
+        }
+      } catch {
+        break;
+      }
     }
   }
-  const uniqueObservations = [...deduplicatedByKey.values()];
+
+  const allFactsById = new Map(factsById);
+  const missingHistoricalKeys = [
+    ...new Set(
+      matches
+        .filter((match): match is MatchedCanonicalObservation => match !== null)
+        .flatMap((match) => match.sourceFactIds)
+        .filter((key) => !allFactsById.has(key)),
+    ),
+  ];
+  if (missingHistoricalKeys.length > 0) {
+    const historicalFacts = await getFactsByKeys(pool, missingHistoricalKeys);
+    for (const fact of historicalFacts) {
+      if (fact.turnKey !== null) {
+        allFactsById.set(fact.factKey, fact);
+      }
+    }
+  }
+
+  const matchedKeys = new Set<string>();
+  const resolvedObservations: BuiltObservation[] = accepted.map((entry, idx) => {
+    const { observation } = entry;
+    const match = matches[idx] ?? null;
+    if (match === null) return observation;
+    matchedKeys.add(match.observationKey);
+    const compatibleHistoricalKeys = match.sourceFactIds.filter((key) => {
+      const fact = allFactsById.get(key);
+      return fact !== undefined && fact.turnKey !== null;
+    });
+    return applyMatchedObservationWithEvidence({
+      observation,
+      match,
+      compatibleHistoricalKeys,
+      factsById: allFactsById,
+      run: runInfo,
+      behavior: deps.behavior,
+    });
+  });
+
+  const uniqueObservations = deduplicateRunObservations(
+    resolvedObservations,
+    allFactsById,
+    runInfo,
+    deps.behavior,
+    {
+      embeddingsByIndex: candidateEmbeddingsByIndex,
+      matchedKeys,
+    },
+  );
 
   for (const observation of uniqueObservations) {
     // One transaction per artifact: the artifact row and its evidence links

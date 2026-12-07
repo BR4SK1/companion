@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node --experimental-strip-types src/main.ts",
     "migrate": "node --experimental-strip-types src/migrate.ts",
+    "audit": "node --experimental-strip-types src/audit-cli.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {

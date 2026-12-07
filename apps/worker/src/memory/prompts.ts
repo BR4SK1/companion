@@ -46,7 +46,7 @@ export class MemoryLlmOutputError extends Error {
 }
 
 export const FACT_EXTRACTION_PROMPT_VERSION = "memory-facts-prompt-v7";
-export const OBSERVATION_CONSOLIDATION_PROMPT_VERSION = "memory-observations-prompt-v9";
+export const OBSERVATION_CONSOLIDATION_PROMPT_VERSION = "memory-observations-prompt-v10";
 export const TEMPORAL_SUMMARY_PROMPT_VERSION = "temporal-v6";
 export const PROFILE_SUMMARY_PROMPT_VERSION = "profile-v1";
 export const MEMORY_PROFILE_PROMPT_VERSION = "v2-1";
@@ -348,6 +348,11 @@ export function parseFactExtractionOutput(
 // Observation consolidation
 // ---------------------------------------------------------------------------
 
+/** Stable short reference handle (`E1`, `E2`, ...) for existing observations in consolidation prompts. */
+export function existingObservationHandle(index: number): string {
+  return `E${String(index + 1)}`;
+}
+
 export function buildObservationConsolidationResponseFormat(
   subjects: readonly string[],
 ) {
@@ -388,6 +393,7 @@ export function buildObservationConsolidationResponseFormat(
                   maxItems: 80,
                   items: { type: "string", minLength: 1, maxLength: 100 },
                 },
+                revisesExistingId: { type: "string", maxLength: 16 },
               },
               required: [
                 "subject",
@@ -398,6 +404,7 @@ export function buildObservationConsolidationResponseFormat(
                 "consequence",
                 "sourceFactIds",
                 "contradictionFactIds",
+                "revisesExistingId",
               ],
             },
           },
@@ -448,7 +455,7 @@ export function buildObservationConsolidationPrompt(
   const sections: string[] = [];
   if (existingObservations !== undefined && existingObservations.trim().length > 0) {
     sections.push(
-      "EXISTING ACTIVE OBSERVATIONS (reference only — do not invent facts from these; reuse stable wording when updating an existing observation, and do not create near-duplicate observations)",
+      'EXISTING ACTIVE OBSERVATIONS (reference only — do not invent facts from these; if extracted facts reinforce, extend, or refine an existing observation, set revisesExistingId to its handle (e.g. "E1") and write one unified concise claim instead of creating a duplicate; otherwise set revisesExistingId to "")',
       existingObservations.trim(),
       "END EXISTING ACTIVE OBSERVATIONS",
       "",
@@ -495,6 +502,7 @@ export function parseObservationConsolidationOutput(
       if (!Array.isArray(contradictionFactIds)) {
         throw new MemoryLlmOutputError(`${label} contradictionFactIds must be an array`);
       }
+      const revisesExistingId = optionalString(item.revisesExistingId);
       return {
         subject: enumValue(item.subject, subjects, "subject", label),
         kind: enumValue(item.kind, OBSERVATION_KINDS, "kind", label) as ObservationKind,
@@ -509,6 +517,7 @@ export function parseObservationConsolidationOutput(
         sourceFactIds: sourceFactIds.map((id) => requiredString(id, "sourceFactIds", label)),
         contradictionFactIds: contradictionFactIds.map((id) =>
           requiredString(id, "contradictionFactIds", label)),
+        ...(revisesExistingId !== undefined ? { revisesExistingId } : {}),
       };
     }),
   };

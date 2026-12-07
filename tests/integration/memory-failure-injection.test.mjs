@@ -98,7 +98,7 @@ const PROMPTS_SQL = `
   INSERT INTO memory_prompt (kind, version, system_prompt)
   VALUES
     ('fact_extraction', 'memory-facts-prompt-v7', 'Extract durable facts from the supplied turns. Test system prompt.'),
-    ('observation_consolidation', 'memory-observations-prompt-v9', 'Consolidate observations from the supplied facts. Test system prompt.'),
+    ('observation_consolidation', 'memory-observations-prompt-v10', 'Consolidate observations from the supplied facts. Test system prompt.'),
     ('temporal_summary', 'temporal-v6', 'Write a diary-style memory summary. Test system prompt.'),
     ('profile_summary', 'profile-v1', 'Write a subject profile from day summaries. Test system prompt.'),
     ('observation_profile', 'v2-1', 'Write a subject profile from observations. Test system prompt.')
@@ -106,7 +106,7 @@ const PROMPTS_SQL = `
 
 const PROMPT_VERSIONS = {
   fact_extraction: "memory-facts-prompt-v7",
-  observation_consolidation: "memory-observations-prompt-v9",
+  observation_consolidation: "memory-observations-prompt-v10",
   temporal_summary: "temporal-v6",
   profile_summary: "profile-v1",
   observation_profile: "v2-1",
