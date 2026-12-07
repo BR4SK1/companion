@@ -62,7 +62,7 @@ import {
   startMemoryRuntime,
 } from "../../apps/worker/src/memory/runtime.ts";
 import { generateTemporalSummary } from "../../apps/worker/src/memory/temporal/generator.ts";
-import { getTemporalPeriod } from "../../apps/worker/src/memory/temporal/periods.ts";
+import { getPreviousPeriod, getTemporalPeriod } from "../../apps/worker/src/memory/temporal/periods.ts";
 import { getTemporalSummaryPromptContext } from "../../apps/worker/src/memory/temporal/store.ts";
 import { generateProfileIfNeeded, getProfileDocument } from "../../apps/worker/src/memory/profiles-v2.ts";
 import {
@@ -96,7 +96,7 @@ const MEMORY_TABLES = [
   "memory_promotion", "memory_promotion_item", "memory_temporal_summary",
   "memory_temporal_summary_message", "memory_profile_summary",
   "memory_observation_profile", "memory_observation_profile_claim",
-  "memory_ingest_state", "memory_operation", "memory_operation_turn",
+  "memory_ingest_state", "memory_operation", "memory_operation_turn", "memory_temporal_output_failure",
   "memory_semantic_shadow_candidate", "memory_semantic_shadow_attempt",
   "memory_semantic_embedding",
 ];
@@ -292,6 +292,7 @@ describe("memory domain work (PostgreSQL)", { skip: !hasDatabase }, () => {
       "0003_memory_work",
       "0004_memory_semantic_shadow",
       "0021_memory_operation_turn_attribution",
+      "0037_memory_temporal_output_failure",
     ]);
     const tables = await pool.query(
       `SELECT table_name FROM information_schema.tables
@@ -878,6 +879,44 @@ describe("memory domain work (PostgreSQL)", { skip: !hasDatabase }, () => {
     assert.equal(fallback.query.emptyQueryFallback, true);
     assert.ok(fallback.results.length >= 2);
   });
+
+  for (const [finishReason, text, category, reason] of [
+    ["length", '{"eventsAndFeelings":"valid","learnedFacts":"","discoveredPreferences":""}', "llm_output_truncated", null],
+    ["stop", '{"unexpected":"private response"}', "llm_output_invalid", "schema_mismatch"],
+    ["unknown provider value", "private response", "llm_output_invalid", "json_parse"],
+  ]) {
+    it(`records the failing child and usage on the parent sweep operation (${finishReason})`, async () => {
+      const day = getPreviousPeriod("day", new Date(), BEHAVIOR);
+      const morning = getTemporalPeriod("morning", day.startAt, BEHAVIOR);
+      await seedTurnAt(pool, store, "Synthetic morning conversation", morning.startAt);
+      const fallback = makeFakeLlm();
+      const runtime = startMemoryRuntime({
+        pool,
+        config: memoryConfig(),
+        configuration: await loadMemoryConfiguration(pool, PROMPT_VERSIONS),
+        callLlm: async (request) => request.userMessage.includes("CONVERSATION EXCERPT")
+          ? { text, finishReason, inputTokens: 123, outputTokens: 456 }
+          : fallback(request),
+        log: () => {},
+      });
+      await runtime.close();
+      const { rows } = await pool.query(
+        `SELECT f.origin_period_key, f.validation_reason, f.error_category, f.finish_reason,
+                f.max_tokens, op.input_tokens, op.output_tokens, op.detail
+         FROM memory_temporal_output_failure f JOIN memory_operation op ON op.id = f.operation_id
+         WHERE f.requested_period_key = $1 AND op.kind = 'temporal_summary' AND op.outcome = 'failed'`,
+        [day.periodKey],
+      );
+      assert.equal(rows.length, 1);
+      const { detail, ...metadata } = rows[0];
+      assert.doesNotMatch(detail, /private response|unknown provider value/);
+      assert.deepEqual(metadata, {
+        origin_period_key: morning.periodKey, validation_reason: reason, error_category: category,
+        finish_reason: finishReason === "unknown provider value" ? "other" : finishReason,
+        max_tokens: 3000, input_tokens: 123, output_tokens: 456,
+      });
+    });
+  }
 
   it("generates temporal summaries and validates the prompt context", async () => {
     const period = getTemporalPeriod("morning", new Date("2026-06-15T18:00:00Z"), BEHAVIOR);

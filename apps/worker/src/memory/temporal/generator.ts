@@ -16,10 +16,12 @@
 import type { PostgresPool } from "@companion/postgres";
 
 import { IMAGE_MESSAGE_MARKER, stripImageActionMarkers } from "../../image/types.ts";
+import { memoryErrorCategory, memoryOutputErrorReason, MemoryLlmTruncatedError } from "../errors.ts";
 import type { MemoryConfig } from "../config.ts";
 import {
   taskPresets,
   type MemoryLlmCaller,
+  type MemoryLlmCallResult,
   type TaskPreset,
 } from "../llm.ts";
 import {
@@ -27,7 +29,8 @@ import {
   buildTemporalSummaryResponseFormat,
   parseTemporalSummaryOutput,
   renderTemporalSummary,
-  TEMPORAL_SUMMARY_PROMPT_VERSION,  promptContentHash,
+  TEMPORAL_SUMMARY_PROMPT_VERSION,
+  promptContentHash,
 } from "../prompts.ts";
 import type { TemporalPeriod, TemporalSummary } from "../types.ts";
 import { getChildPeriods } from "./periods.ts";
@@ -420,6 +423,32 @@ function sourceText(units: readonly SourceUnit[]): string {
   return units.map((unit) => unit.text).join("\n\n");
 }
 
+/** Metadata for the single failing model response, including a recursively generated child. */
+export class TemporalOutputFailure extends Error {
+  readonly period: TemporalPeriod;
+  readonly category: string;
+  readonly validationReason: ReturnType<typeof memoryOutputErrorReason>;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly maxTokens: number;
+  readonly finishReason: string | null;
+
+  constructor(error: unknown, period: TemporalPeriod, result: MemoryLlmCallResult, maxTokens: number) {
+    const category = memoryErrorCategory(error);
+    super(category);
+    this.period = period;
+    this.category = category;
+    this.validationReason = memoryOutputErrorReason(error);
+    this.inputTokens = result.inputTokens;
+    this.outputTokens = result.outputTokens;
+    this.maxTokens = maxTokens;
+    // Never persist arbitrary provider-supplied text.
+    this.finishReason = result.finishReason == null ? null :
+      ["length", "stop", "content_filter", "tool_calls", "error"].includes(result.finishReason)
+        ? result.finishReason : "other";
+  }
+}
+
 async function callSummaryModel(
   deps: TemporalGeneratorDeps,
   period: TemporalPeriod,
@@ -439,22 +468,31 @@ async function callSummaryModel(
     sourceText(units),
     budget.maxMemoryChars,
   );
+  const taskPreset = getTemporalSummaryTaskPreset(period.kind, budget, deps.config);
   const result = await deps.callLlm({
     systemPrompt: prompt.systemPrompt,
     userMessage: prompt.messages[0]!.content,
-    taskPreset: getTemporalSummaryTaskPreset(period.kind, budget, deps.config),
+    taskPreset,
     responseFormat: buildTemporalSummaryResponseFormat(budget.maxMemoryChars),
   });
 
-  const output = parseTemporalSummaryOutput(result.text);
-
-  return {
-    content: renderTemporalSummary(
+  let content: string;
+  try {
+    if (result.finishReason === "length") {
+      throw new MemoryLlmTruncatedError("Temporal memory response was truncated");
+    }
+    content = renderTemporalSummary(
       period,
-      output,
+      parseTemporalSummaryOutput(result.text),
       budget.maxMemoryChars,
       deps.userLabel,
-    ),
+    );
+  } catch (error) {
+    throw new TemporalOutputFailure(error, period, result, taskPreset.maxTokens);
+  }
+
+  return {
+    content,
     inputTokens: result.inputTokens,
     outputTokens: result.outputTokens,
     callCount: 1,

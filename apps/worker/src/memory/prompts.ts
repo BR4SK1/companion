@@ -592,6 +592,9 @@ export function buildTemporalSummaryPrompt(
 }
 
 export function parseTemporalSummaryOutput(text: string): TemporalSummaryOutput {
+  if (!text.trim()) {
+    throw new MemoryLlmOutputError("Temporal memory response was missing", "missing_content");
+  }
   const value = parseObject(text, "Temporal memory");
   const eventsAndFeelings = value.eventsAndFeelings;
   const learnedFacts = value.learnedFacts;
@@ -601,7 +604,7 @@ export function parseTemporalSummaryOutput(text: string): TemporalSummaryOutput 
     typeof learnedFacts !== "string" ||
     typeof discoveredPreferences !== "string"
   ) {
-    throw new MemoryLlmOutputError("Temporal memory response did not match the expected schema");
+    throw new MemoryLlmOutputError("Temporal memory response did not match the expected schema", "schema_mismatch");
   }
   const output = {
     eventsAndFeelings: eventsAndFeelings.trim(),
@@ -609,7 +612,7 @@ export function parseTemporalSummaryOutput(text: string): TemporalSummaryOutput 
     discoveredPreferences: discoveredPreferences.trim(),
   };
   if (Object.values(output).every((field) => !field)) {
-    throw new MemoryLlmOutputError("Temporal memory response was empty");
+    throw new MemoryLlmOutputError("Temporal memory response was empty", "empty_content");
   }
   return output;
 }
@@ -694,7 +697,7 @@ export function renderTemporalSummary(
     { key: "preferences", label: "Preferences I noticed", text: preferenceText },
   ].filter((section) => section.text);
   if (sections.length === 0) {
-    throw new MemoryLlmOutputError("Temporal memory body was empty after normalization");
+    throw new MemoryLlmOutputError("Temporal memory body was empty after normalization", "empty_content");
   }
 
   const fixedChars =
