@@ -664,4 +664,18 @@ export const memoryMigrations: readonly Migration[] = [
         DROP CONSTRAINT memory_ingest_state_watermark_turn_id_fkey;
     `,
   },
+  {
+    id: "0037_memory_temporal_output_failure",
+    sql: `
+      CREATE TABLE memory_temporal_output_failure (
+        operation_id uuid PRIMARY KEY REFERENCES memory_operation (id) ON DELETE CASCADE,
+        requested_period_key text NOT NULL,
+        origin_period_key text NOT NULL,
+        error_category text NOT NULL,
+        validation_reason text,
+        finish_reason text,
+        max_tokens integer NOT NULL
+      );
+    `,
+  },
 ];

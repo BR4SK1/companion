@@ -56,6 +56,7 @@ import { generateProfileIfNeeded } from "./profiles-v2.ts";
 import { startProfileRuntime } from "./profile-runtime.ts";
 import {
   generateTemporalSummary,
+  TemporalOutputFailure,
   type TemporalGeneratorDeps,
 } from "./temporal/generator.ts";
 import { getClosedTemporalSummaryPeriods } from "./temporal/periods.ts";
@@ -523,17 +524,38 @@ export function startMemoryRuntime(deps: MemoryRuntimeDeps): MemoryRuntime {
           });
         }
       } catch (error) {
-        const category = memoryErrorCategory(error);
-        log(`[MEMORY] temporal summary ${period.kind} ${period.periodKey} failed: ${category}`);
-        await recordMemoryOperation(pool, {
-          kind: "temporal_summary",
-          outcome: "failed",
-          detail: `kind=${period.kind} periodKey=${period.periodKey} error=${category}`,
-          model: config.model,
-          promptVersion: "temporal-v6",
-          startedAt,
-          finishedAt: new Date(),
-        }).catch(() => undefined);
+        const failure = error instanceof TemporalOutputFailure ? error : null;
+        const category = failure?.category ?? memoryErrorCategory(error);
+        const detail = `kind=${period.kind} periodKey=${period.periodKey} error=${category}` +
+          (failure ? ` origin=${failure.period.periodKey} reason=${failure.validationReason ?? category}` : "");
+        log(`[MEMORY] temporal summary failed: ${detail}`);
+        if (failure) {
+          await pool.query(
+            `WITH op AS (
+               INSERT INTO memory_operation
+                 (kind, outcome, detail, model, prompt_version, input_tokens, output_tokens, started_at, finished_at)
+               VALUES ('temporal_summary', 'failed', $1, $2, $3, $4, $5, $6, now())
+               RETURNING id
+             )
+             INSERT INTO memory_temporal_output_failure
+               (operation_id, requested_period_key, origin_period_key, error_category,
+                validation_reason, finish_reason, max_tokens)
+             SELECT id, $7, $8, $9, $10, $11, $12 FROM op`,
+            [detail, config.model, TEMPORAL_SUMMARY_PROMPT_VERSION, failure.inputTokens,
+              failure.outputTokens, startedAt, period.periodKey, failure.period.periodKey,
+              category, failure.validationReason, failure.finishReason, failure.maxTokens],
+          ).catch((cause: unknown) => log(`[MEMORY] temporal failure trace write failed: ${memoryErrorCategory(cause)}`));
+        } else {
+          await recordMemoryOperation(pool, {
+            kind: "temporal_summary",
+            outcome: "failed",
+            detail,
+            model: config.model,
+            promptVersion: TEMPORAL_SUMMARY_PROMPT_VERSION,
+            startedAt,
+            finishedAt: new Date(),
+          }).catch(() => undefined);
+        }
       }
     }
 
