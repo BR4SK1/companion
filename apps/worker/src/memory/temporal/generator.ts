@@ -48,9 +48,9 @@ const COVERAGE_SELECTION_VERSION = "coverage-v4";
 // Leaf budgets must cover the model's reasoning (counted against max_tokens
 // on OpenRouter) plus the visible summary — tight ceilings made the model
 // return empty output at finishReason "length".
-const SUMMARY_MIN_TOKENS = 3000;
+const SUMMARY_MIN_TOKENS = 6000;
 const SUMMARY_TOKENS_PER_MESSAGE = 6;
-const SUMMARY_MAX_TOKENS = 4000;
+const SUMMARY_MAX_TOKENS = 8000;
 const SUMMARY_CHARS_PER_TOKEN = 3;
 
 const LEAF_KINDS: readonly TemporalPeriod["kind"][] = ["morning", "afternoon", "night"];

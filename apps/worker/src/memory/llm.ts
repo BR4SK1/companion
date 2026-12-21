@@ -363,7 +363,7 @@ export function taskPresets(config: {
     config.reasoningEffort ?? fallback;
   return {
     temporalSummaryLeaf: {
-      maxTokens: 4000,
+      maxTokens: 8000,
       honorMaxTokens: true,
       temperature: 0.3,
       reasoningEffort: effort("high"),
