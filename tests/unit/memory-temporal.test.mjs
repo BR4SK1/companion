@@ -162,11 +162,11 @@ describe("temporal summary prompts", () => {
 
   it("scales the budget with message count and clamps it", () => {
     const small = getSummaryBudget(10);
-    assert.equal(small.maxTokens, 3000);
-    assert.equal(small.maxMemoryChars, 3000 * 3 > 6000 ? 6000 : Math.floor(3000 * 3));
+    assert.equal(small.maxTokens, 6000);
+    assert.equal(small.maxMemoryChars, 6000);
     assert.deepEqual(getSummaryBudget(0), getSummaryBudget(1));
-    const large = getSummaryBudget(1000);
-    assert.equal(large.maxTokens, 4000);
+    const large = getSummaryBudget(2000);
+    assert.equal(large.maxTokens, 8000);
     assert.equal(large.maxMemoryChars, 6000);
   });
 });

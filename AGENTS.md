@@ -19,6 +19,14 @@ The [architecture overview](docs/architecture/overview.md) describes the web/BFF
 
 Before any database connection or infrastructure work, read the local guide under `.private/infrastructure/`. If it is unavailable or insufficient for the task, stop and ask; do not assume it exists in other checkouts or worktrees.
 
+## Local response-quality evaluation harness
+
+When explicitly authorized to measure or iterate on live response quality or decision-model consistency against non-production, check the local-only evaluation harness under `.private/eval/` (gitignored; do not assume it exists in other checkouts or commit its scenarios, fixtures, or run outputs).
+
+- **Multi-pass scripted response evals (`run-eval.mjs`):** Runs repeatable live multi-turn conversations through the non-production worker's real message-processing pipeline, collects relational attempt traces, scores deterministic invariants plus OpenRouter Decisions (`noul`/`score`) rubrics, and saves raw artifacts locally while printing a compact aggregated summary (`summary.md` / `summary.json`) with mean/min–max ranges across `N` runs (typically 3–4), baseline deltas (`--compare`), and top worst-scoring outliers. Read only the compact summary and flagged outliers rather than full transcripts to conserve tokens.
+- **Cross-model decision consistency (`eval-deciders.mjs`):** Benchmarks candidate OpenRouter Decisions models on identical sampled turns and live response-pattern criteria, reporting availability, latency, cost, confidence, and a pairwise agreement matrix so round-robin pools stay consistent.
+- **Safety boundaries:** Reset and write operations target the non-production database and non-production module scope only — never mutate production state from the harness. Run live provider tests only when authorized by the owner, and never read, print, or store credentials or Kubernetes Secret values on the host.
+
 ## Public-content and safety rules
 
 - Keep public documentation standalone, generic, and safe to publish. Do not include copied source, private infrastructure identifiers, sensitive usage descriptions, personal details, credentials, or links to non-public documents.
