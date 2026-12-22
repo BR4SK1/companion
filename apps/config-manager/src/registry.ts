@@ -312,6 +312,7 @@ export const TABLE_REGISTRY: readonly TableDef[] = [
     columns: [
       text("type_key", { minLength: 1 }),
       text("interpretation_guidance", { prompt: true, minLength: 1 }),
+      number("weight", { min: 0.01 }),
     ],
   },
   {

@@ -2,9 +2,11 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  familiarityForAnswers,
   relationshipDayStreaks,
   relationshipDayStreaksForDays,
   selectInitiativeQuestions,
+  selectRelevantCompanionAnswers,
   selectUnansweredQuestionsForExtraction,
   summarizeRelationship,
   renderRelationshipContext,
@@ -867,5 +869,153 @@ describe("main reply output budget by base familiarity tier", () => {
       loadRelationshipContext: async () => "legacy string context",
     });
     assert.equal(staticRequest.max_tokens, 1234);
+  });
+});
+
+describe("weighted familiarity, asked flag, and pre-authored companion answers", () => {
+  const weightedConfig = {
+    ...configuration,
+    questions: [
+      { id: "q-trivia", key: "fav_color", typeKey: "surface", typeGuidance: "light", typeWeight: 0.5, tierId: "t0", tierPosition: 0, text: "What is your favorite color?", position: 0 },
+      { id: "q-deep", key: "biggest_fear", typeKey: "emotional", typeGuidance: "deep", typeWeight: 2.5, tierId: "t1", tierPosition: 1, text: "What is your biggest fear in life?", position: 1 },
+      { id: "q-intimate", key: "romantic_ideal", typeKey: "intimacy", typeGuidance: "intimate", typeWeight: 3.0, tierId: "t2", tierPosition: 2, text: "What makes a romantic evening feel special?", position: 2 },
+    ],
+  };
+
+  it("excludes unasked pre-authored companion answers from familiarity and weights deeper categories higher", () => {
+    // Eligible weight = 2 * (0.5 + 2.5 + 3.0) = 12.0.
+    // Unasked pre-authored assistant answers must contribute 0.
+    // Discussed emotional user answer (2.5) + discussed romantic assistant answer (3.0) = 5.5 / 12.0.
+    const answers = [
+      { questionId: "q-trivia", questionKey: "fav_color", questionText: "What is your favorite color?", participant: "assistant", answer: "Forest green.", clarificationNeeded: false, asked: false, authored: true, tierPosition: 0 },
+      { questionId: "q-deep", questionKey: "biggest_fear", questionText: "What is your biggest fear in life?", participant: "assistant", answer: "Losing touch with people I love.", clarificationNeeded: false, asked: false, authored: true, tierPosition: 1 },
+      { questionId: "q-deep", questionKey: "biggest_fear", questionText: "What is your biggest fear in life?", participant: "user", answer: "Being misunderstood.", clarificationNeeded: false, asked: true, authored: false, tierPosition: 1 },
+      { questionId: "q-intimate", questionKey: "romantic_ideal", questionText: "What makes a romantic evening feel special?", participant: "assistant", answer: "Quiet rain and cooking together.", clarificationNeeded: false, asked: true, authored: true, tierPosition: 2 },
+    ];
+    const fam = familiarityForAnswers(weightedConfig, answers);
+    assert.ok(Math.abs(fam - 5.5 / 12) < 1e-9);
+
+    const summary = summarizeRelationship({
+      configuration: weightedConfig,
+      firstConversationAt: new Date("2026-01-01T00:00:00Z"),
+      userActivityAt: [],
+      now: new Date("2026-01-05T00:00:00Z"),
+      answers,
+    });
+    assert.equal(summary.answeredSlots, 2);
+    assert.equal(summary.userAnsweredSlots, 1);
+    assert.equal(summary.assistantAnsweredSlots, 1);
+    assert.ok(Math.abs(summary.familiarity - 5.5 / 12) < 1e-9);
+  });
+
+  it("prioritizes topic-relevant higher-tier questions in extraction even when lower-tier trivia is unasked", () => {
+    const manyTrivia = Array.from({ length: 10 }, (_, i) => ({
+      id: `q-t-${i}`,
+      key: `trivia_${i}`,
+      typeKey: "surface",
+      typeGuidance: "light",
+      typeWeight: 0.5,
+      tierId: "t0",
+      tierPosition: 0,
+      text: `Trivia item ${i}?`,
+      position: i,
+    }));
+    const configWithMany = {
+      ...weightedConfig,
+      questions: [...manyTrivia, weightedConfig.questions[1], weightedConfig.questions[2]],
+    };
+    // Even with a pre-authored assistant row (asked: false), romantic_ideal stays eligible for extraction!
+    const selected = selectUnansweredQuestionsForExtraction({
+      configuration: configWithMany,
+      answers: [
+        { questionKey: "romantic_ideal", participant: "assistant", asked: false },
+      ],
+      recentText: "What makes a romantic evening feel special to you?",
+    });
+    assert.equal(selected[0]?.key, "romantic_ideal");
+  });
+
+  it("surfaces stage-eligible pre-authored companion answers in chat context without leaking higher tiers", () => {
+    const answers = [
+      { questionId: "q-trivia", questionKey: "fav_color", questionText: "What is your favorite color?", participant: "assistant", answer: "Forest green.", clarificationNeeded: false, asked: false, authored: true, tierPosition: 0 },
+      { questionId: "q-intimate", questionKey: "romantic_ideal", questionText: "What makes a romantic evening feel special?", participant: "assistant", answer: "Quiet rain and cooking together.", clarificationNeeded: false, asked: false, authored: true, tierPosition: 2 },
+    ];
+    const summaryAtTier0 = summarizeRelationship({
+      configuration: weightedConfig,
+      firstConversationAt: new Date("2026-01-01T00:00:00Z"),
+      userActivityAt: [],
+      now: new Date("2026-01-02T00:00:00Z"),
+      answers,
+    });
+    assert.equal(summaryAtTier0.effectiveTier.position, 0);
+
+    // Asking about color at tier 0 returns the canonical answer even though asked=false.
+    const colorMatches = selectRelevantCompanionAnswers({
+      summary: summaryAtTier0,
+      recentText: "What is your favorite color?",
+    });
+    assert.equal(colorMatches.length, 1);
+    assert.equal(colorMatches[0]?.answer, "Forest green.");
+
+    // Asking about a tier-2 question while at tier 0 must NOT leak the tier-2 answer.
+    const blockedMatches = selectRelevantCompanionAnswers({
+      summary: summaryAtTier0,
+      recentText: "What makes a romantic evening feel special?",
+    });
+    assert.equal(blockedMatches.length, 0);
+
+    const rendered = renderRelationshipContext(summaryAtTier0, {
+      recentText: "What is your favorite color?",
+    });
+    assert.match(rendered, /Your established answers if these topics come up/);
+    assert.match(rendered, /Forest green\./);
+  });
+
+  it("passes unasked pre-authored assistant answers as knownAssistantAnswer and preserves authored values on upsert", async () => {
+    let sentPrompt;
+    const pool = {
+      query: async () => ({
+        rows: [
+          {
+            question_key: "fav_color",
+            participant: "assistant",
+            current_answer: "Forest green.",
+            clarification_needed: false,
+            asked: false,
+            authored: true,
+          },
+        ],
+      }),
+    };
+    const store = createRelationshipStore({ pool, configuration: weightedConfig });
+    const extracted = await store.extractAnswers({
+      userText: "What's your favorite color?",
+      assistantText: "Definitely forest green.",
+      callLlm: async (input) => {
+        sentPrompt = JSON.parse(input.userMessage);
+        return {
+          text: JSON.stringify({
+            answers: [
+              { questionKey: "fav_color", participant: "assistant", answer: "Forest green.", clarificationNeeded: false },
+            ],
+          }),
+          finishReason: "stop",
+        };
+      },
+      taskPreset: { maxTokens: 100 },
+    });
+    assert.equal(sentPrompt.current_interpretations.length, 0, "unasked pre-authored answers are not sent as discussed interpretations");
+    const colorQ = sentPrompt.questions.find((q) => q.questionKey === "fav_color");
+    assert.equal(colorQ.knownAssistantAnswer, "Forest green.");
+    assert.equal(extracted.length, 1);
+
+    const queries = [];
+    await store.recordAnswers(
+      { query: async (sql, values) => { queries.push({ sql, values }); return { rows: [] }; } },
+      extracted,
+    );
+    assert.equal(queries.length, 1);
+    assert.match(queries[0].sql, /WHEN relationship_answer\.authored THEN relationship_answer\.current_answer/);
+    assert.match(queries[0].sql, /asked = true/);
   });
 });

@@ -19,6 +19,8 @@ export interface RelationshipQuestion {
   readonly key: string;
   readonly typeKey: string;
   readonly typeGuidance: string;
+  /** Positive familiarity weight from `relationship_question_type.weight` (default 1). */
+  readonly typeWeight?: number;
   readonly tierId: string;
   readonly tierPosition: number;
   readonly text: string;
@@ -47,6 +49,14 @@ export interface RelationshipAnswer {
   readonly participant: RelationshipParticipant;
   readonly answer: string;
   readonly clarificationNeeded: boolean;
+  /** Whether this slot has been discussed in conversation (defaults to true for legacy callers). */
+  readonly asked?: boolean;
+  /** When true, `answer` is an owner-authored canonical value that extraction must not overwrite. */
+  readonly authored?: boolean;
+  /** Question's configured tier position, when loaded with tier join. */
+  readonly tierPosition?: number;
+  /** Timestamp when this slot was first discussed in conversation. */
+  readonly askedAt?: Date | null;
   /** Last update timestamp for this answer row, when loaded from persistence. */
   readonly updatedAt?: Date;
 }

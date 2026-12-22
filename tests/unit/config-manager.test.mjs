@@ -73,7 +73,7 @@ function mockSnapshot() {
       { id: "44444444-4444-4444-8444-444444444444", tier_key: "mock-second", position: 100, minimum_familiarity: 0.5, label: "second", prompt: "Second tier mock prompt", behavioral_guidance: "Mock guidance" },
     ],
     relationship_question_type: [
-      { type_key: "mock-type", interpretation_guidance: "Mock interpretation guidance" },
+      { type_key: "mock-type", interpretation_guidance: "Mock interpretation guidance", weight: 1 },
     ],
     relationship_question: [
       { id: "55555555-5555-4555-8555-555555555555", question_key: "mock-q", type_key: "mock-type", tier_id: "33333333-3333-4333-8333-333333333333", question_text: "Mock question?", enabled: true, position: 0 },

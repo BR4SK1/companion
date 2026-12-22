@@ -949,14 +949,17 @@ async function main(): Promise<void> {
             // successive tier); a disabled relationship is the first
             // tier (500). Answer extraction stays conditional on the
             // store and its LLM caller being provisioned.
-            loadRelationshipContext: async (_turnId, referenceTime) => {
+            loadRelationshipContext: async (_turnId, referenceTime, userText) => {
               if (provisionedRelationshipStore === undefined) {
                 return { context: null, baseTierOrdinal: 0, baseTierKey: null };
               }
               const summary =
                 await provisionedRelationshipStore.getSummary(referenceTime);
               return {
-                context: renderRelationshipContext(summary),
+                context: renderRelationshipContext(
+                  summary,
+                  userText !== undefined ? { recentText: userText } : undefined,
+                ),
                 baseTierOrdinal: summary.baseTierOrdinal,
                 baseTierKey: summary.baseTier.key,
                 effectiveTierKey: summary.effectiveTier.key,

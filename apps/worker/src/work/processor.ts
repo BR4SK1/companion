@@ -297,6 +297,7 @@ export interface TurnProcessorDeps {
   readonly loadRelationshipContext?: (
     turnId: string,
     referenceTime: Date,
+    userText?: string,
   ) => Promise<
     | string
     | null
@@ -531,6 +532,12 @@ export async function processTurnWork(
   let chosenArticle: ArticleMemoryCandidate | null = null;
   let articleChunk: string | null = null;
 
+  const currentUserText = work.messages
+    .filter((message) => message.role === "user")
+    .map((message) => message.content.trim())
+    .filter(Boolean)
+    .join("\n");
+
   // Relationship context is independently optional and degrading, like the
   // other domain-owned context loaders. Loaded before memory and decisions so
   // stage-gated core memories, pattern selection, and prompt-module decisions
@@ -542,7 +549,11 @@ export async function processTurnWork(
   let decisionRelationshipStage: DecisionRelationshipStage | null = null;
   if (deps.loadRelationshipContext !== undefined) {
     try {
-      const loaded = await deps.loadRelationshipContext(work.turn.id, attemptReferenceTime);
+      const loaded = await deps.loadRelationshipContext(
+        work.turn.id,
+        attemptReferenceTime,
+        currentUserText,
+      );
       if (typeof loaded === "string" || loaded === null) {
         relationshipChunk = loaded;
       } else {
@@ -579,11 +590,6 @@ export async function processTurnWork(
   let temporalChunk: string | null = null;
   let recallChunk: string | null = null;
   let recallFactKeys: string[] = [];
-  const currentUserText = work.messages
-    .filter((message) => message.role === "user")
-    .map((message) => message.content.trim())
-    .filter(Boolean)
-    .join("\n");
   if (deps.loadMemoryContext !== undefined) {
     if (currentUserText.length > 0) {
       try {

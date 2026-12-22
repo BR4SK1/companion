@@ -1092,12 +1092,14 @@ async function loadRelationshipInput(
     question_key: string;
     type_key: string;
     interpretation_guidance: string;
+    type_weight?: string | number;
     tier_id: string;
     tier_position: number;
     question_text: string;
     position: number;
   }>(
     `SELECT q.id, q.question_key, q.type_key, qt.interpretation_guidance,
+            qt.weight AS type_weight,
             q.tier_id, t.position AS tier_position, q.question_text, q.position
      FROM relationship_question q
      JOIN relationship_question_type qt ON qt.type_key = q.type_key
@@ -1127,10 +1129,12 @@ async function loadRelationshipInput(
     participant: string;
     current_answer: string;
     clarification_needed: boolean;
+    asked?: boolean;
+    authored?: boolean;
     updated_at: Date;
   }>(
     `SELECT a.question_id, q.question_key, q.question_text, a.participant,
-            a.current_answer, a.clarification_needed, a.updated_at
+            a.current_answer, a.clarification_needed, a.asked, a.authored, a.updated_at
      FROM relationship_answer a
      JOIN relationship_question q ON q.id = a.question_id
      WHERE q.enabled = true
@@ -1151,6 +1155,10 @@ async function loadRelationshipInput(
     key: row.question_key,
     typeKey: row.type_key,
     typeGuidance: row.interpretation_guidance,
+    typeWeight:
+      row.type_weight !== undefined && Number.isFinite(Number(row.type_weight))
+        ? Number(row.type_weight)
+        : 1,
     tierId: row.tier_id,
     tierPosition: Number(row.tier_position),
     text: row.question_text,
@@ -1194,6 +1202,8 @@ async function loadRelationshipInput(
     participant: row.participant as RelationshipParticipant,
     answer: row.current_answer,
     clarificationNeeded: row.clarification_needed,
+    ...(row.asked !== undefined ? { asked: row.asked } : {}),
+    ...(row.authored !== undefined ? { authored: row.authored } : {}),
     updatedAt: row.updated_at,
   }));
 

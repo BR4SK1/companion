@@ -13,7 +13,7 @@ import type {
 } from "./types.ts";
 import {
   baseTierIndex,
-  familiarityForAnsweredSlots,
+  isAnswerAsked,
   selectInitiativeQuestions,
   selectUnansweredQuestionsForExtraction,
   summarizeRelationship,
@@ -51,6 +51,7 @@ interface QuestionRow {
   question_key: string;
   type_key: string;
   interpretation_guidance: string;
+  type_weight?: string | number;
   tier_id: string;
   tier_position: number;
   question_text: string;
@@ -63,6 +64,10 @@ interface AnswerRow {
   participant: string;
   current_answer: string;
   clarification_needed: boolean;
+  asked?: boolean;
+  authored?: boolean;
+  tier_position?: number;
+  asked_at?: Date | null;
   updated_at?: Date;
 }
 interface FirstMessageRow { effective_at: Date; }
@@ -150,6 +155,7 @@ export async function loadRelationshipConfiguration(
     ),
     pool.query<QuestionRow>(
       `SELECT q.id, q.question_key, q.type_key, qt.interpretation_guidance,
+              qt.weight AS type_weight,
               q.tier_id, t.position AS tier_position, q.question_text, q.position
        FROM relationship_question q
        JOIN relationship_question_type qt ON qt.type_key = q.type_key
@@ -172,6 +178,10 @@ export async function loadRelationshipConfiguration(
     key: row.question_key,
     typeKey: row.type_key,
     typeGuidance: row.interpretation_guidance,
+    typeWeight:
+      row.type_weight !== undefined && Number.isFinite(Number(row.type_weight))
+        ? Number(row.type_weight)
+        : 1,
     tierId: row.tier_id,
     tierPosition: Number(row.tier_position),
     text: row.question_text,
@@ -265,6 +275,7 @@ function promptForExtraction(
     readonly answer: string;
     readonly clarificationNeeded: boolean;
   }[],
+  preauthoredAssistantByKey: ReadonlyMap<string, string>,
 ): string {
   return JSON.stringify({
     relationshipType: configuration.relationshipType,
@@ -272,16 +283,20 @@ function promptForExtraction(
     response_contract: {
       answers: "Array of {questionKey, participant:'user'|'assistant', answer, clarificationNeeded:boolean}.",
       omission: "Omit a participant/question pair when the new turn provides no relevant evidence; never erase an existing answer by omission.",
-      interpretation: "Give the best current interpretation when new-turn evidence is ambiguous or conflicts with a prior interpretation, and set clarificationNeeded=true. Do not invent facts. Attribute user answers only from the user's own statements and assistant answers only from the assistant reply. A prior interpretation is context for detecting change, not proof; omit slots without relevant new-turn evidence.",
+      interpretation: "Give the best current interpretation when new-turn evidence is ambiguous or conflicts with a prior interpretation, and set clarificationNeeded=true. Do not invent facts. Attribute user answers only from the user's own statements and assistant answers only from the assistant reply. If a question includes knownAssistantAnswer and the assistant expressed or shared that answer in this turn, include {questionKey, participant:'assistant', answer: knownAssistantAnswer, clarificationNeeded:false} so it is marked as discussed. A prior interpretation is context for detecting change, not proof; omit slots without relevant new-turn evidence.",
     },
     current_interpretations: currentAnswers,
-    questions: questions.map((question) => ({
-      questionKey: question.key,
-      type: question.typeKey,
-      typeGuidance: question.typeGuidance,
-      tierPosition: question.tierPosition,
-      question: question.text,
-    })),
+    questions: questions.map((question) => {
+      const knownAssistantAnswer = preauthoredAssistantByKey.get(question.key);
+      return {
+        questionKey: question.key,
+        type: question.typeKey,
+        typeGuidance: question.typeGuidance,
+        tierPosition: question.tierPosition,
+        question: question.text,
+        ...(knownAssistantAnswer !== undefined ? { knownAssistantAnswer } : {}),
+      };
+    }),
     new_turn: {
       user_messages: userText,
       assistant_reply: assistantText,
@@ -296,14 +311,20 @@ export function createRelationshipStore(input: {
   const { pool, configuration } = input;
 
   async function getBaseTier(client?: PostgresPoolClient): Promise<RelationshipTier> {
-    const { rows: [row] } = await (client ?? pool).query<{ answered: number }>(
-      `SELECT count(*)::integer AS answered
+    const { rows: [row] } = await (client ?? pool).query<{ asked_weight: number }>(
+      `SELECT COALESCE(SUM(qt.weight), 0)::double precision AS asked_weight
        FROM relationship_answer a
        JOIN relationship_question q ON q.id = a.question_id
-       WHERE q.enabled = true`,
+       JOIN relationship_question_type qt ON qt.type_key = q.type_key
+       WHERE q.enabled = true AND a.asked = true`,
     );
     if (row === undefined) throw new Error("Relationship familiarity is unavailable");
-    const familiarity = familiarityForAnsweredSlots(row.answered, configuration.questions.length);
+    const totalPerParticipantWeight = configuration.questions.reduce(
+      (sum, q) => sum + (typeof q.typeWeight === "number" && q.typeWeight > 0 ? q.typeWeight : 1),
+      0,
+    );
+    const eligibleWeight = totalPerParticipantWeight * 2;
+    const familiarity = eligibleWeight <= 0 ? 0 : Math.min(1, Number(row.asked_weight) / eligibleWeight);
     return configuration.tiers[baseTierIndex(familiarity, configuration.tiers)]!;
   }
 
@@ -326,9 +347,11 @@ export function createRelationshipStore(input: {
       ),
       pool.query<AnswerRow>(
         `SELECT a.question_id, q.question_key, q.question_text, a.participant,
-                a.current_answer, a.clarification_needed, a.updated_at
+                a.current_answer, a.clarification_needed, a.asked, a.authored,
+                a.asked_at, t.position AS tier_position, a.updated_at
          FROM relationship_answer a
          JOIN relationship_question q ON q.id = a.question_id
+         JOIN relationship_tier t ON t.id = q.tier_id
          WHERE q.enabled = true
          ORDER BY q.position, q.question_key, a.participant`,
       ),
@@ -342,6 +365,10 @@ export function createRelationshipStore(input: {
       participant: row.participant as RelationshipParticipant,
       answer: row.current_answer,
       clarificationNeeded: row.clarification_needed,
+      ...(row.asked !== undefined ? { asked: row.asked } : {}),
+      ...(row.authored !== undefined ? { authored: row.authored } : {}),
+      ...(row.tier_position !== undefined ? { tierPosition: Number(row.tier_position) } : {}),
+      ...(row.asked_at !== undefined ? { askedAt: row.asked_at } : {}),
       ...(row.updated_at !== undefined ? { updatedAt: row.updated_at } : {}),
     }));
     return summarizeRelationship({
@@ -381,7 +408,8 @@ export function createRelationshipStore(input: {
     taskPreset: TaskPreset;
   }): Promise<readonly RelationshipExtractionItem[]> {
     const currentAnswerRows = await pool.query<AnswerRow>(
-      `SELECT q.question_key, a.participant, a.current_answer, a.clarification_needed
+      `SELECT q.question_key, a.participant, a.current_answer, a.clarification_needed,
+              a.asked, a.authored
        FROM relationship_answer a
        JOIN relationship_question q ON q.id = a.question_id
        WHERE q.enabled = true`,
@@ -391,18 +419,33 @@ export function createRelationshipStore(input: {
       participant: row.participant as RelationshipParticipant,
       answer: row.current_answer,
       clarificationNeeded: row.clarification_needed,
+      ...(row.asked !== undefined ? { asked: row.asked } : {}),
+      ...(row.authored !== undefined ? { authored: row.authored } : {}),
     }));
-    // Bound the extraction prompt to a few not-yet-fully-answered questions
-    // in configured rank order. The full enabled bank still defines slot
-    // eligibility and familiarity (summarizeRelationship), and which
-    // returned keys are accepted (knownQuestions below) and recorded
-    // (recordAnswers); only what is shown to the extractor is bounded.
+    const preauthoredAssistantByKey = new Map<string, string>();
+    for (const row of currentAnswers) {
+      if (row.participant === "assistant" && row.authored === true && !isAnswerAsked(row)) {
+        preauthoredAssistantByKey.set(row.questionKey, row.answer);
+      }
+    }
+    // Select topic-relevant unasked questions across ALL tiers first, then fill
+    // remaining slots in configured rank order. Unasked pre-authored companion
+    // answers remain eligible so sharing them marks `asked = true`.
     const questions = selectUnansweredQuestionsForExtraction({
       configuration,
       answers: currentAnswers,
+      recentText: `${params.userText}\n${params.assistantText}`,
     });
     if (questions.length === 0) return [];
     const selectedKeys = new Set(questions.map((question) => question.key));
+    const discussedAnswers = currentAnswers
+      .filter((answer) => selectedKeys.has(answer.questionKey) && isAnswerAsked(answer))
+      .map(({ questionKey, participant, answer, clarificationNeeded }) => ({
+        questionKey,
+        participant,
+        answer,
+        clarificationNeeded,
+      }));
     const result = await params.callLlm({
       systemPrompt: "Extract only evidence from the supplied new conversation turn into the supplied shared-bank question slots. Follow the supplied runtime instructions and response contract.",
       userMessage: promptForExtraction(
@@ -410,7 +453,8 @@ export function createRelationshipStore(input: {
         questions,
         params.userText,
         params.assistantText,
-        currentAnswers.filter((answer) => selectedKeys.has(answer.questionKey)),
+        discussedAnswers,
+        preauthoredAssistantByKey,
       ),
       taskPreset: params.taskPreset,
       responseFormat: { type: "json_object" },
@@ -448,11 +492,19 @@ export function createRelationshipStore(input: {
       if (question === undefined) continue;
       await client.query(
         `INSERT INTO relationship_answer
-           (question_id, participant, current_answer, clarification_needed)
-         VALUES ($1, $2, $3, $4)
+           (question_id, participant, current_answer, clarification_needed, asked, asked_at, authored)
+         VALUES ($1, $2, $3, $4, true, now(), false)
          ON CONFLICT (question_id, participant) DO UPDATE SET
-           current_answer = EXCLUDED.current_answer,
-           clarification_needed = EXCLUDED.clarification_needed,
+           current_answer = CASE
+             WHEN relationship_answer.authored THEN relationship_answer.current_answer
+             ELSE EXCLUDED.current_answer
+           END,
+           clarification_needed = CASE
+             WHEN relationship_answer.authored THEN false
+             ELSE EXCLUDED.clarification_needed
+           END,
+           asked = true,
+           asked_at = COALESCE(relationship_answer.asked_at, now()),
            updated_at = now()`,
         [question.id, item.participant, item.answer, item.clarificationNeeded],
       );

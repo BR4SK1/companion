@@ -141,6 +141,55 @@ export function familiarityForAnsweredSlots(answeredSlots: number, questionCount
   return questionCount === 0 ? 0 : answeredSlots / (2 * questionCount);
 }
 
+/** True when a relationship answer slot has actually been discussed in conversation. */
+export function isAnswerAsked(answer: { readonly asked?: boolean }): boolean {
+  return answer.asked !== false;
+}
+
+function questionWeight(question: Pick<RelationshipQuestion, "typeWeight">): number {
+  const weight = question.typeWeight;
+  return typeof weight === "number" && Number.isFinite(weight) && weight > 0 ? weight : 1;
+}
+
+/**
+ * Compute weighted familiarity in [0, 1] over asked participant slots only.
+ * Unasked pre-authored companion answers (`asked === false`) do not count
+ * toward familiarity until actually discussed. Reduces identically to
+ * `answeredSlots / (2 * questionCount)` when all question weights equal 1.
+ */
+export function familiarityForAnswers(
+  configuration: Pick<RelationshipConfiguration, "questions">,
+  answers: readonly {
+    readonly questionKey: string;
+    readonly participant: RelationshipParticipant;
+    readonly asked?: boolean;
+  }[],
+): number {
+  if (configuration.questions.length === 0) return 0;
+  const weightByKey = new Map<string, number>();
+  let totalPerParticipantWeight = 0;
+  for (const question of configuration.questions) {
+    const w = questionWeight(question);
+    weightByKey.set(question.key, w);
+    totalPerParticipantWeight += w;
+  }
+  const eligibleWeight = totalPerParticipantWeight * 2;
+  if (eligibleWeight <= 0) return 0;
+
+  const countedSlots = new Set<string>();
+  let askedWeight = 0;
+  for (const answer of answers) {
+    if (!isAnswerAsked(answer)) continue;
+    const w = weightByKey.get(answer.questionKey);
+    if (w === undefined) continue;
+    const slotKey = `${answer.questionKey}\u0000${answer.participant}`;
+    if (countedSlots.has(slotKey)) continue;
+    countedSlots.add(slotKey);
+    askedWeight += w;
+  }
+  return Math.min(1, askedWeight / eligibleWeight);
+}
+
 export function selectRelationshipTiers(input: {
   readonly familiarity: number;
   readonly timeKnownDays: number;
@@ -209,12 +258,13 @@ export function summarizeRelationship(input: {
         now: input.now,
         behaviorTime: input.configuration.behaviorTime,
       });
-  const answeredSlots = input.answers.length;
-  const userAnsweredSlots = input.answers.filter((answer) => answer.participant === "user").length;
-  const assistantAnsweredSlots = input.answers.filter((answer) => answer.participant === "assistant").length;
+  const askedAnswers = input.answers.filter(isAnswerAsked);
+  const answeredSlots = askedAnswers.length;
+  const userAnsweredSlots = askedAnswers.filter((answer) => answer.participant === "user").length;
+  const assistantAnsweredSlots = askedAnswers.filter((answer) => answer.participant === "assistant").length;
   const eligibleSlotsPerParticipant = input.configuration.questions.length;
   const eligibleSlots = eligibleSlotsPerParticipant * 2;
-  const familiarity = familiarityForAnsweredSlots(answeredSlots, eligibleSlotsPerParticipant);
+  const familiarity = familiarityForAnswers(input.configuration, askedAnswers);
   const tiers = selectRelationshipTiers({
     familiarity,
     timeKnownDays,
@@ -250,13 +300,20 @@ export const RELATIONSHIP_EXTRACTION_QUESTION_LIMIT = 5;
 /** Each enabled question contributes one slot per participant. */
 const PARTICIPANT_SLOTS_PER_QUESTION = 2;
 
+/** Maximum number of topic-matched questions added on top of rank order when recentText is supplied. */
+export const RELATIONSHIP_EXTRACTION_TOPIC_LIMIT = 8;
+const RELATIONSHIP_EXTRACTION_MAX_WITH_TOPICS = 12;
+
 /**
- * Select the not-yet-fully-answered questions one extraction pass may
- * consider, in configured rank order (tier position, question position,
- * then question key — the order the configuration loader returns).
- * A question is still eligible while either participant slot has no
- * recorded answer; a question with both slots answered drops out, so the
- * bank is consumed progressively rather than re-shown every turn.
+ * Select the not-yet-fully-asked questions one extraction pass may consider.
+ * A slot counts as filled only when `asked !== false`, so pre-authored
+ * companion answers (`asked === false`) remain eligible to be marked as
+ * discussed when shared in conversation.
+ *
+ * When `recentText` is supplied, questions across ALL tiers whose text or key
+ * overlaps the turn are prioritized first so unanswered lower-tier trivia never
+ * starves extraction on deeper/higher-tier conversations. Remaining capacity
+ * fills in configured rank order (tier position, question position, key).
  */
 export function selectUnansweredQuestionsForExtraction(input: {
   readonly configuration: RelationshipConfiguration;
@@ -264,25 +321,32 @@ export function selectUnansweredQuestionsForExtraction(input: {
   readonly answers: readonly {
     readonly questionKey: string;
     readonly participant: RelationshipParticipant;
+    readonly asked?: boolean;
   }[];
+  readonly recentText?: string;
   readonly limit?: number;
 }): readonly RelationshipQuestion[] {
-  const limit = input.limit ?? RELATIONSHIP_EXTRACTION_QUESTION_LIMIT;
-  if (!Number.isInteger(limit) || limit < 0) {
+  const explicitLimit = input.limit;
+  const baseLimit = explicitLimit ?? RELATIONSHIP_EXTRACTION_QUESTION_LIMIT;
+  if (!Number.isInteger(baseLimit) || baseLimit < 0) {
     throw new RangeError(
-      `extraction question limit must be a non-negative integer, got ${String(limit)}`,
+      `extraction question limit must be a non-negative integer, got ${String(baseLimit)}`,
     );
   }
-  const answeredSlotsByKey = new Map<string, Set<RelationshipParticipant>>();
+  if (baseLimit === 0) return [];
+
+  const askedSlotsByKey = new Map<string, Set<RelationshipParticipant>>();
   for (const answer of input.answers) {
-    let slots = answeredSlotsByKey.get(answer.questionKey);
+    if (!isAnswerAsked(answer)) continue;
+    let slots = askedSlotsByKey.get(answer.questionKey);
     if (slots === undefined) {
       slots = new Set();
-      answeredSlotsByKey.set(answer.questionKey, slots);
+      askedSlotsByKey.set(answer.questionKey, slots);
     }
     slots.add(answer.participant);
   }
-  return [...input.configuration.questions]
+
+  const eligible = [...input.configuration.questions]
     .sort(
       (left, right) =>
         left.tierPosition - right.tierPosition ||
@@ -291,10 +355,67 @@ export function selectUnansweredQuestionsForExtraction(input: {
     )
     .filter(
       (question) =>
-        (answeredSlotsByKey.get(question.key)?.size ?? 0) <
+        (askedSlotsByKey.get(question.key)?.size ?? 0) <
         PARTICIPANT_SLOTS_PER_QUESTION,
-    )
-    .slice(0, limit);
+    );
+
+  const recentTokens =
+    input.recentText !== undefined && input.recentText.trim().length > 0
+      ? tokenizeForMatching(input.recentText)
+      : new Set<string>();
+
+  if (recentTokens.size === 0) {
+    return eligible.slice(0, baseLimit);
+  }
+
+  const topicMatched = eligible
+    .map((question) => ({
+      question,
+      score: tokenOverlapScore(
+        recentTokens,
+        `${question.text} ${question.key.replace(/[_-]+/g, " ")}`,
+      ),
+    }))
+    .filter((entry) => entry.score > 0)
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        a.question.tierPosition - b.question.tierPosition ||
+        a.question.position - b.question.position ||
+        a.question.key.localeCompare(b.question.key),
+    );
+
+  if (topicMatched.length === 0) {
+    return eligible.slice(0, baseLimit);
+  }
+
+  const totalCap =
+    explicitLimit !== undefined
+      ? explicitLimit
+      : Math.min(
+          RELATIONSHIP_EXTRACTION_MAX_WITH_TOPICS,
+          Math.min(topicMatched.length, RELATIONSHIP_EXTRACTION_TOPIC_LIMIT) +
+            RELATIONSHIP_EXTRACTION_QUESTION_LIMIT,
+        );
+  const topicCap =
+    explicitLimit !== undefined
+      ? explicitLimit
+      : Math.min(RELATIONSHIP_EXTRACTION_TOPIC_LIMIT, totalCap);
+
+  const selected: RelationshipQuestion[] = [];
+  const selectedKeys = new Set<string>();
+  for (const entry of topicMatched) {
+    if (selected.length >= topicCap) break;
+    selected.push(entry.question);
+    selectedKeys.add(entry.question.key);
+  }
+  for (const question of eligible) {
+    if (selected.length >= totalCap) break;
+    if (selectedKeys.has(question.key)) continue;
+    selected.push(question);
+    selectedKeys.add(question.key);
+  }
+  return selected;
 }
 
 export const DEFAULT_INITIATIVE_QUESTION_LIMIT = 4;
@@ -388,7 +509,7 @@ export function selectInitiativeQuestions(input: {
 
   const userAnswerByKey = new Map<string, RelationshipAnswer>();
   for (const answer of input.summary.answers) {
-    if (answer.participant === "user") {
+    if (answer.participant === "user" && isAnswerAsked(answer)) {
       userAnswerByKey.set(answer.questionKey, answer);
     }
   }
@@ -551,12 +672,60 @@ export function selectInitiativeQuestions(input: {
   return picked;
 }
 
+const DEFAULT_RELEVANT_COMPANION_ANSWERS_LIMIT = 3;
+const MIN_COMPANION_ANSWER_OVERLAP = 1;
+
+/**
+ * Select up to `limit` (default 3) stage-eligible canonical companion answers
+ * whose question topic overlaps `recentText`, so the companion draws from its
+ * pre-authored facts instead of inventing contradicting answers in real time.
+ */
+export function selectRelevantCompanionAnswers(input: {
+  readonly summary: Pick<RelationshipSummary, "answers" | "effectiveTier">;
+  readonly recentText: string;
+  readonly limit?: number;
+}): readonly RelationshipAnswer[] {
+  const recentTokens = tokenizeForMatching(input.recentText);
+  if (recentTokens.size === 0) return [];
+  const limit = Math.max(0, input.limit ?? DEFAULT_RELEVANT_COMPANION_ANSWERS_LIMIT);
+  if (limit === 0) return [];
+  const maxTierPosition = input.summary.effectiveTier.position;
+
+  const scored: Array<{ readonly answer: RelationshipAnswer; readonly score: number }> = [];
+  for (const answer of input.summary.answers) {
+    if (answer.participant !== "assistant") continue;
+    if (answer.tierPosition !== undefined && answer.tierPosition > maxTierPosition) {
+      continue;
+    }
+    const score = tokenOverlapScore(
+      recentTokens,
+      `${answer.questionText} ${answer.questionKey.replace(/[_-]+/g, " ")}`,
+    );
+    if (score < MIN_COMPANION_ANSWER_OVERLAP) continue;
+    scored.push({ answer, score });
+  }
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      Number(b.answer.authored === true) - Number(a.answer.authored === true) ||
+      a.answer.questionKey.localeCompare(b.answer.questionKey),
+  );
+  return scored.slice(0, limit).map((item) => item.answer);
+}
+
 /**
  * Slim familiarity context: stage/tier, time known, streaks, and reply budget.
  * Settled and clarification-needed answers stay out of this chunk so every turn
- * stays lean; curated questions are surfaced dynamically only on initiative turns.
+ * stays lean; curated questions are surfaced dynamically only on initiative
+ * turns. When `recentText` is supplied, up to 3 topic-matched stage-eligible
+ * canonical companion answers are included so the companion stays consistent
+ * with pre-authored answers instead of inventing contradicting facts.
  */
-export function renderRelationshipContext(summary: RelationshipSummary): string {
+export function renderRelationshipContext(
+  summary: RelationshipSummary,
+  options?: { readonly recentText?: string },
+): string {
   const lines = [
     `Relationship type: ${summary.relationshipType}.`,
     `Time known: ${summary.timeKnownDays} day(s) (first recorded: ${summary.firstConversationDate ?? "not yet recorded"}); active day streak: ${summary.activeDayStreak}; missed day streak: ${summary.missedDayStreak}.`,
@@ -565,5 +734,18 @@ export function renderRelationshipContext(summary: RelationshipSummary): string 
     summary.effectiveTier.behavioralGuidance,
     `Reply length: keep this reply concise and natural for texting (1–2 short paragraphs unless the topic genuinely calls for more, aiming for at most about ${String(mainReplyMaxTokensForSummary(summary))} output tokens).`,
   ];
+  if (options?.recentText !== undefined && options.recentText.trim().length > 0) {
+    const relevant = selectRelevantCompanionAnswers({
+      summary,
+      recentText: options.recentText,
+    });
+    if (relevant.length > 0) {
+      lines.push(
+        "",
+        "Your established answers if these topics come up (stay consistent with these rather than inventing different facts):",
+        ...relevant.map((item) => `- ${item.questionText} ${item.answer}`),
+      );
+    }
+  }
   return lines.join("\n");
 }

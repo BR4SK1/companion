@@ -1335,7 +1335,7 @@ export function analyzeRelationship(
 
   const userAnsweredIds = new Set(
     input.answers
-      .filter((answer) => answer.participant === "user")
+      .filter((answer) => answer.participant === "user" && answer.asked !== false)
       .map((answer) => answer.questionId),
   );
   const allUnansweredUserQuestions = input.configuration.questions
@@ -1347,7 +1347,7 @@ export function analyzeRelationship(
     }));
 
   const clarificationNeededCount = input.answers.filter(
-    (answer) => answer.clarificationNeeded,
+    (answer) => answer.asked !== false && answer.clarificationNeeded,
   ).length;
 
   return {
