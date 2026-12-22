@@ -9,7 +9,7 @@
  * returned in any response.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import {
   createPostgresPool,
@@ -249,14 +249,20 @@ export class PostgresConfigStore implements ConfigStore {
         for (const row of change.inserted) {
           const def = TABLE_BY_NAME.get(change.table)!;
           const statementColumns = def.columns.map((c) => c.name);
-          const placeholders = statementColumns.map((_, i) => `$${i + 1}`);
-          const values = def.columns.map((col) => {
+          const values: unknown[] = def.columns.map((col) => {
             const value = row[col.name] ?? null;
             if (col.auto === true && col.name === "updated_at") return new Date().toISOString();
             if (col.auto === true && col.name === "revision") return 1;
             if (col.name === "id" && row[col.name] === null) return randomUUID();
             return value;
           });
+          if (change.table === "memory_core_memory") {
+            statementColumns.push("content_hash");
+            values.push(
+              createHash("sha256").update(String(row["claim"] ?? "")).digest("hex"),
+            );
+          }
+          const placeholders = statementColumns.map((_, i) => `$${i + 1}`);
           await client.query(
             `INSERT INTO ${change.table} (${statementColumns.join(", ")}) VALUES (${placeholders.join(", ")})`,
             values,
@@ -272,6 +278,14 @@ export class PostgresConfigStore implements ConfigStore {
             (col, i) => `${col} = $${i + 1}`,
           );
           const values: unknown[] = update.changed.map((col) => update.row[col] ?? null);
+          if (change.table === "memory_core_memory" && update.changed.includes("claim")) {
+            setColumns.push(`content_hash = $${values.length + 1}`);
+            values.push(
+              createHash("sha256").update(String(update.row["claim"] ?? "")).digest("hex"),
+            );
+            setColumns.push("embedding = NULL");
+            setColumns.push("embedding_content_hash = NULL");
+          }
           for (const col of def.columns) {
             if (col.auto !== true) continue;
             if (col.name === "updated_at") {

@@ -250,6 +250,17 @@ function validateSnapshot(snapshot: Snapshot): string[] {
     }
   }
 
+  // memory_core_memory: FK membership against memory_subject.
+  const coreMemories = rowsOf("memory_core_memory");
+  if (coreMemories.length > 0) {
+    const subjectIds = new Set(subjects.map((s) => String(s["id"])));
+    for (const cm of coreMemories) {
+      if (!subjectIds.has(String(cm["subject_id"]))) {
+        errors.push(`memory_core_memory '${String(cm["id"])}' references a missing subject`);
+      }
+    }
+  }
+
   // prompt_module: execution-config shape mirrors the DB CHECK.
   for (const m of rowsOf("prompt_module")) {
     const ctx = `prompt_module '${String(m["module_key"])}'`;

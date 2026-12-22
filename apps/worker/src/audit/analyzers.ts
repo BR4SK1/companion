@@ -1118,6 +1118,22 @@ export function analyzeMemoryHealth(
         summary: `${missing}/${input.embeddings.activeObservationsTotal} active canonical observation(s) lack embeddings.`,
       });
     }
+    if (
+      input.vectorTableAvailable &&
+      input.embeddings.coreMemoriesTotal !== undefined &&
+      input.embeddings.coreMemoriesEmbedded !== undefined &&
+      input.embeddings.coreMemoriesTotal > 0 &&
+      input.embeddings.coreMemoriesEmbedded < input.embeddings.coreMemoriesTotal
+    ) {
+      const missingCore =
+        input.embeddings.coreMemoriesTotal - input.embeddings.coreMemoriesEmbedded;
+      findings.push({
+        severity: "warn",
+        section: "memory",
+        code: "memory_core_embedding_backlog",
+        summary: `${missingCore}/${input.embeddings.coreMemoriesTotal} enabled core memory row(s) lack current embeddings.`,
+      });
+    }
   }
 
   return {

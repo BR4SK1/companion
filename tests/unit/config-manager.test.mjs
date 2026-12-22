@@ -31,6 +31,9 @@ function mockSnapshot() {
       { id: "user", role: "user", profile_enabled: true, source_label: "Mock user", profile_evidence_rule: "Mock evidence rule for user.", position: 0 },
       { id: "assistant", role: "assistant", profile_enabled: true, source_label: "Mock assistant", profile_evidence_rule: "Mock evidence rule for assistant.", position: 1 },
     ],
+    memory_core_memory: [
+      { id: "core-1", subject_id: "assistant", claim: "I grew up near the coast.", min_tier_position: 0, enabled: true, updated_at: "2026-11-01T00:00:00.000Z" },
+    ],
     memory_prompt: [
       { kind: "fact_extraction", version: "mock-v1", system_prompt: LONG_PROMPT },
     ],
@@ -267,6 +270,16 @@ describe("config manager mock verification", () => {
       ["empty identity prompt", [{ table: "chat_identity", key: { id: "identity" }, row: { content: "   " } }]],
       ["invalid timezone", [{ table: "companion_time_settings", key: { id: true }, row: { timezone: "Not/AZone" } }]],
       ["unordered engagement bands", [{ table: "engagement_bands", key: { id: true }, row: { lull_ms: 999000000 } }]],
+      [
+        "core memory referencing missing subject",
+        [
+          {
+            table: "memory_core_memory",
+            key: { id: "core-bad" },
+            row: { id: "core-bad", subject_id: "missing-subject", claim: "Some backstory", min_tier_position: 0, enabled: true },
+          },
+        ],
+      ],
       [
         "duplicate routine slot",
         [

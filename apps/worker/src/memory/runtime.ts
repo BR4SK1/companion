@@ -237,7 +237,11 @@ export function startMemoryRuntime(deps: MemoryRuntimeDeps): MemoryRuntime {
       if (result.selected > 0) {
         log(`[MEMORY] semantic embedding reconciliation: selected=${String(result.selected)} stored=${String(result.stored)} failed=${String(result.failed)}`);
       }
-      const coreResult = await reconcileCoreMemoryEmbeddings({ pool, client: embeddingClient });
+      const coreResult = await reconcileCoreMemoryEmbeddings({
+        pool,
+        client: embeddingClient,
+        maxBatches: 16,
+      });
       if (coreResult.selected > 0) {
         log(`[MEMORY] core-memory embedding reconciliation: selected=${String(coreResult.selected)} stored=${String(coreResult.stored)} failed=${String(coreResult.failed)}`);
       }

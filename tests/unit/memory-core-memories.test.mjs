@@ -126,6 +126,80 @@ describe("authored core memory recall", () => {
     );
   });
 
+  it("re-embeds core memories whose claim changed and drains multiple batches", async () => {
+    const freshClaim = "I have always preferred quiet bookstores.";
+    const freshHash = embeddingContentHash(renderEmbeddingInput({ claim: freshClaim }));
+    const editedClaim = "I started playing guitar when I was fourteen.";
+    const updates = [];
+    const embedCalls = [];
+
+    const pool = {
+      async query(sql, params) {
+        const text = String(sql);
+        if (text.includes("SELECT id, claim")) {
+          return {
+            rows: [
+              {
+                id: "core-fresh",
+                claim: freshClaim,
+                missing_embedding: false,
+                embedding_content_hash: freshHash,
+                version_mismatch: false,
+              },
+              {
+                id: "core-edited",
+                claim: editedClaim,
+                missing_embedding: false,
+                embedding_content_hash: "stale-old-hash",
+                version_mismatch: false,
+              },
+              {
+                id: "core-missing-1",
+                claim: "I grew up near a small cedar lake.",
+                missing_embedding: true,
+                embedding_content_hash: null,
+                version_mismatch: false,
+              },
+              {
+                id: "core-missing-2",
+                claim: "I make strong coffee before sunrise.",
+                missing_embedding: true,
+                embedding_content_hash: null,
+                version_mismatch: false,
+              },
+            ],
+          };
+        }
+        if (text.includes("UPDATE memory_core_memory")) {
+          updates.push(params);
+          return { rows: [] };
+        }
+        return { rows: [] };
+      },
+    };
+    const client = {
+      busy: false,
+      async embed(texts, inputType) {
+        assert.equal(inputType, "document");
+        embedCalls.push(texts.length);
+        return texts.map(() => [1, ...Array(EMBEDDING_DIMENSIONS - 1).fill(0)]);
+      },
+    };
+
+    const res = await reconcileCoreMemoryEmbeddings({
+      pool,
+      client,
+      batchSize: 2,
+      maxBatches: 4,
+    });
+    assert.deepEqual(res, { selected: 3, stored: 3, failed: 0 });
+    assert.deepEqual(embedCalls, [2, 1]);
+    assert.deepEqual(
+      updates.map((u) => u[0]),
+      ["core-edited", "core-missing-1", "core-missing-2"],
+    );
+  });
+
   it("renders timeless core memories without relative age tags even when no learned items matched", () => {
     const rendered = buildCanonicalMemoryContextForPrompt({
       items: [],

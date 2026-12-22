@@ -264,77 +264,117 @@ export async function recallCoreMemories(
 
 /**
  * Backfill/refresh pgvector embeddings for enabled `memory_core_memory` rows
- * whose vector is missing or stale relative to the current claim/model.
+ * whose vector is missing, stale relative to the current claim text, or built
+ * under an older embedding model/version.
+ *
+ * Scans enabled core memories and verifies `embedding_content_hash` against
+ * the rendered claim so edits made via SQL or config-manager are always
+ * re-embedded. Processes up to `maxBatches` sequential batches per call so
+ * freshly seeded core-memory sets finish embedding promptly on startup.
  */
 export async function reconcileCoreMemoryEmbeddings(input: {
   readonly pool: PostgresPool;
   readonly client: EmbeddingClient;
   readonly batchSize?: number;
+  readonly maxBatches?: number;
 }): Promise<{ readonly selected: number; readonly stored: number; readonly failed: number }> {
   const batchSize = Math.max(1, Math.min(input.batchSize ?? EMBEDDING_MAX_INPUTS, EMBEDDING_MAX_INPUTS));
-  const pending = await input.pool.query<{ id: string; claim: string }>(
-    `SELECT id, claim
+  const maxBatches = Math.max(1, Math.min(input.maxBatches ?? 1, 64));
+  const candidates = await input.pool.query<{
+    id: string;
+    claim: string;
+    missing_embedding?: boolean;
+    embedding_content_hash?: string | null;
+    version_mismatch?: boolean;
+  }>(
+    `SELECT id, claim,
+            (embedding IS NULL) AS missing_embedding,
+            embedding_content_hash,
+            (
+              embedding_input_version IS DISTINCT FROM $1
+              OR embedding_model IS DISTINCT FROM $2
+              OR embedding_model_revision IS DISTINCT FROM $3
+              OR embedding_code_revision IS DISTINCT FROM $4
+            ) AS version_mismatch
      FROM memory_core_memory
      WHERE enabled = true
-       AND (
-         embedding IS NULL
-         OR embedding_content_hash IS NULL
-         OR embedding_input_version IS DISTINCT FROM $2
-         OR embedding_model IS DISTINCT FROM $3
-         OR embedding_model_revision IS DISTINCT FROM $4
-         OR embedding_code_revision IS DISTINCT FROM $5
-       )
-     ORDER BY updated_at ASC, id ASC
-     LIMIT $1`,
+     ORDER BY (embedding IS NULL) DESC, updated_at ASC, id ASC
+     LIMIT 2000`,
     [
-      batchSize,
       EMBEDDING_INPUT_VERSION,
       EMBEDDING_MODEL,
       EMBEDDING_MODEL_REVISION,
       EMBEDDING_CODE_REVISION,
     ],
   );
-  if (pending.rows.length === 0) {
+
+  const stale: Array<{ readonly id: string; readonly rendered: string; readonly hash: string }> = [];
+  const maxItems = batchSize * maxBatches;
+  for (const row of candidates.rows) {
+    const rendered = renderEmbeddingInput({ claim: row.claim });
+    const expectedHash = embeddingContentHash(rendered);
+    const needsEmbedding =
+      row.missing_embedding === true ||
+      row.version_mismatch === true ||
+      typeof row.embedding_content_hash !== "string" ||
+      row.embedding_content_hash !== expectedHash;
+    if (!needsEmbedding) continue;
+    stale.push({ id: row.id, rendered, hash: expectedHash });
+    if (stale.length >= maxItems) break;
+  }
+
+  if (stale.length === 0) {
     return { selected: 0, stored: 0, failed: 0 };
   }
-  const rendered = pending.rows.map((row) => renderEmbeddingInput({ claim: row.claim }));
-  let vectors: readonly (readonly number[])[];
-  try {
-    vectors = await input.client.embed(rendered, "document");
-  } catch {
-    return { selected: pending.rows.length, stored: 0, failed: pending.rows.length };
-  }
+
+  let selected = 0;
   let stored = 0;
-  for (let i = 0; i < pending.rows.length; i += 1) {
-    const row = pending.rows[i]!;
-    const vector = vectors[i];
-    if (vector === undefined) continue;
-    const hash = embeddingContentHash(rendered[i]!);
-    await input.pool.query(
-      `UPDATE memory_core_memory
-       SET embedding = $2::vector(768),
-           embedding_content_hash = $3,
-           embedding_input_version = $4,
-           embedding_model = $5,
-           embedding_model_revision = $6,
-           embedding_code_revision = $7,
-           updated_at = now()
-       WHERE id = $1`,
-      [
-        row.id,
-        vectorLiteral(vector),
-        hash,
-        EMBEDDING_INPUT_VERSION,
-        EMBEDDING_MODEL,
-        EMBEDDING_MODEL_REVISION,
-        EMBEDDING_CODE_REVISION,
-      ],
-    );
-    stored += 1;
+  let failed = 0;
+
+  for (let offset = 0; offset < stale.length; offset += batchSize) {
+    const chunk = stale.slice(offset, offset + batchSize);
+    selected += chunk.length;
+    let vectors: readonly (readonly number[])[];
+    try {
+      vectors = await input.client.embed(
+        chunk.map((item) => item.rendered),
+        "document",
+      );
+    } catch {
+      failed += chunk.length;
+      break;
+    }
+    for (let i = 0; i < chunk.length; i += 1) {
+      const item = chunk[i]!;
+      const vector = vectors[i];
+      if (vector === undefined) {
+        failed += 1;
+        continue;
+      }
+      await input.pool.query(
+        `UPDATE memory_core_memory
+         SET content_hash = $3,
+             embedding = $2::vector(768),
+             embedding_content_hash = $3,
+             embedding_input_version = $4,
+             embedding_model = $5,
+             embedding_model_revision = $6,
+             embedding_code_revision = $7,
+             updated_at = now()
+         WHERE id = $1`,
+        [
+          item.id,
+          vectorLiteral(vector),
+          item.hash,
+          EMBEDDING_INPUT_VERSION,
+          EMBEDDING_MODEL,
+          EMBEDDING_MODEL_REVISION,
+          EMBEDDING_CODE_REVISION,
+        ],
+      );
+      stored += 1;
+    }
   }
-  return {
-    selected: pending.rows.length,
-    stored,
-    failed: pending.rows.length - stored,
-  };
+
+  return { selected, stored, failed };
 }

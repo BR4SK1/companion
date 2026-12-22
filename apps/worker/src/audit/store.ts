@@ -6,6 +6,12 @@ import {
 
 import { IMAGE_MESSAGE_MARKER } from "../image/types.ts";
 import {
+  EMBEDDING_CODE_REVISION,
+  EMBEDDING_INPUT_VERSION,
+  EMBEDDING_MODEL,
+  EMBEDDING_MODEL_REVISION,
+} from "../memory/embeddings.ts";
+import {
   MEMORY_PROFILE_PROMPT_VERSION,
   TEMPORAL_SUMMARY_PROMPT_VERSION,
   promptContentHash,
@@ -782,6 +788,35 @@ async function loadMemoryInput(
       [similarityFloor],
     );
 
+    const coreTableResult = await client.query<{ exists: boolean }>(
+      `SELECT to_regclass('public.memory_core_memory') IS NOT NULL AS exists`,
+    );
+    let coreMemoriesTotal: number | undefined;
+    let coreMemoriesEmbedded: number | undefined;
+    if (coreTableResult.rows[0]?.exists === true) {
+      const coreCovResult = await client.query<{ total: number; embedded: number }>(
+        `SELECT count(*)::int AS total,
+                count(*) FILTER (
+                  WHERE embedding IS NOT NULL
+                    AND embedding_content_hash IS NOT NULL
+                    AND embedding_input_version = $1
+                    AND embedding_model = $2
+                    AND embedding_model_revision = $3
+                    AND embedding_code_revision = $4
+                )::int AS embedded
+         FROM memory_core_memory
+         WHERE enabled = true`,
+        [
+          EMBEDDING_INPUT_VERSION,
+          EMBEDDING_MODEL,
+          EMBEDDING_MODEL_REVISION,
+          EMBEDDING_CODE_REVISION,
+        ],
+      );
+      coreMemoriesTotal = coreCovResult.rows[0]?.total ?? 0;
+      coreMemoriesEmbedded = coreCovResult.rows[0]?.embedded ?? 0;
+    }
+
     const errorCategories: Record<string, number> = {};
     let errorRows = 0;
     for (const row of embErrorsResult.rows) {
@@ -794,6 +829,8 @@ async function loadMemoryInput(
       activeObservationsEmbedded: obsCovResult.rows[0]?.embedded ?? 0,
       factsInWindowTotal: factCovResult.rows[0]?.total ?? 0,
       factsInWindowEmbedded: factCovResult.rows[0]?.embedded ?? 0,
+      ...(coreMemoriesTotal !== undefined ? { coreMemoriesTotal } : {}),
+      ...(coreMemoriesEmbedded !== undefined ? { coreMemoriesEmbedded } : {}),
       errorRows,
       errorCategories,
     };

@@ -513,6 +513,7 @@ async function main(): Promise<void> {
                     ? ` window=${recall.query.timeRange.description}`
                     : "") +
                   ` queryChars=${String(recallQuery.length)} results=${String(recall.results.length)}` +
+                  ` coreMemories=${String(coreMemories.length)}` +
                   ` facts=${String(recall.diagnostics.factCandidates)}` +
                   ` observations=${String(recall.diagnostics.observationCandidates)}` +
                   ` semantic=${String(recall.diagnostics.semanticUsed ?? false)}` +

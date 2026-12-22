@@ -148,6 +148,19 @@ export const TABLE_REGISTRY: readonly TableDef[] = [
     ],
   },
   {
+    table: "memory_core_memory",
+    primaryKey: ["id"],
+    singleton: false,
+    columns: [
+      text("id", { minLength: 1 }),
+      text("subject_id", { minLength: 1 }),
+      text("claim", { prompt: true, minLength: 1, maxLength: 2000 }),
+      integer("min_tier_position", { min: 0 }),
+      boolean("enabled"),
+      updatedAt(),
+    ],
+  },
+  {
     table: "memory_prompt",
     primaryKey: ["kind", "version"],
     singleton: false,
