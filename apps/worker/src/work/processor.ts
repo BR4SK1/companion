@@ -249,6 +249,8 @@ export interface TurnProcessorDeps {
     readonly userText: string;
     readonly history?: readonly ConversationMessage[];
     readonly referenceTime: Date;
+    /** Effective familiarity tier position for stage-gating authored core memories. */
+    readonly effectiveTierPosition?: number | null;
   }) => Promise<MemoryChatContext | null>;
   /**
    * Loads a small curated subset of relationship questions (3–4 max) ONLY when
@@ -305,6 +307,7 @@ export interface TurnProcessorDeps {
         readonly effectiveTierKey?: string | null;
         readonly effectiveTierLabel?: string | null;
         readonly effectiveTierPrompt?: string | null;
+        readonly effectiveTierPosition?: number | null;
       }
   >;
   /** Optional configured scheduled/applied routine state; failures degrade to no context. */
@@ -528,14 +531,50 @@ export async function processTurnWork(
   let chosenArticle: ArticleMemoryCandidate | null = null;
   let articleChunk: string | null = null;
 
+  // Relationship context is independently optional and degrading, like the
+  // other domain-owned context loaders. Loaded before memory and decisions so
+  // stage-gated core memories, pattern selection, and prompt-module decisions
+  // all see the current familiarity stage.
+  let relationshipChunk: string | null = null;
+  let relationshipBaseTierOrdinal: number | undefined;
+  let relationshipBaseTierKey: string | null = null;
+  let relationshipEffectiveTierPosition: number | null = null;
+  let decisionRelationshipStage: DecisionRelationshipStage | null = null;
+  if (deps.loadRelationshipContext !== undefined) {
+    try {
+      const loaded = await deps.loadRelationshipContext(work.turn.id, attemptReferenceTime);
+      if (typeof loaded === "string" || loaded === null) {
+        relationshipChunk = loaded;
+      } else {
+        relationshipChunk = loaded.context;
+        relationshipBaseTierOrdinal = loaded.baseTierOrdinal;
+        relationshipBaseTierKey = loaded.baseTierKey ?? null;
+        relationshipEffectiveTierPosition =
+          typeof loaded.effectiveTierPosition === "number"
+            ? loaded.effectiveTierPosition
+            : loaded.baseTierOrdinal;
+        if (
+          typeof loaded.effectiveTierKey === "string" &&
+          loaded.effectiveTierKey.trim().length > 0 &&
+          typeof loaded.effectiveTierLabel === "string" &&
+          loaded.effectiveTierLabel.trim().length > 0
+        ) {
+          decisionRelationshipStage = {
+            tierKey: loaded.effectiveTierKey.trim(),
+            label: loaded.effectiveTierLabel.trim(),
+            summary: (loaded.effectiveTierPrompt ?? "").trim(),
+          };
+        }
+      }
+    } catch {
+      console.warn(
+        `[RELATIONSHIP] context load failed for turn ${work.turn.id}; continuing without relationship context`,
+      );
+    }
+  }
+
   // Memory context assembly, before the decision step so the article-memory
-  // share candidates can deduplicate against the turn's lexical recall (the
-  // decision state remains conversation-only, so the reorder has no
-  // behavioral effect on the decision itself). Memory must never fail a
-  // turn: loader errors are logged and the turn continues without the failed
-  // section. Each loaded section is sent as its own synthetic system message
-  // (null message source in the chat trace); a section that rendered nothing
-  // contributes no chunk at all.
+  // share candidates can deduplicate against the turn's lexical recall.
   let profilesChunk: string | null = null;
   let temporalChunk: string | null = null;
   let recallChunk: string | null = null;
@@ -554,6 +593,9 @@ export async function processTurnWork(
           userText: currentUserText,
           history,
           referenceTime: attemptReferenceTime,
+          ...(relationshipEffectiveTierPosition !== null
+            ? { effectiveTierPosition: relationshipEffectiveTierPosition }
+            : {}),
         });
         profilesChunk = loaded?.profileSection ?? null;
         temporalChunk = loaded?.temporalContext ?? null;
@@ -591,43 +633,6 @@ export async function processTurnWork(
     }
   }
   const articleShareAsked = articleCandidates.length > 0;
-
-  // Relationship context is independently optional and degrading, like the
-  // other domain-owned context loaders. Loaded before decisions so pattern and
-  // prompt-module selection can respect the current familiarity stage rather
-  // than guessing from message text alone.
-  let relationshipChunk: string | null = null;
-  let relationshipBaseTierOrdinal: number | undefined;
-  let relationshipBaseTierKey: string | null = null;
-  let decisionRelationshipStage: DecisionRelationshipStage | null = null;
-  if (deps.loadRelationshipContext !== undefined) {
-    try {
-      const loaded = await deps.loadRelationshipContext(work.turn.id, attemptReferenceTime);
-      if (typeof loaded === "string" || loaded === null) {
-        relationshipChunk = loaded;
-      } else {
-        relationshipChunk = loaded.context;
-        relationshipBaseTierOrdinal = loaded.baseTierOrdinal;
-        relationshipBaseTierKey = loaded.baseTierKey ?? null;
-        if (
-          typeof loaded.effectiveTierKey === "string" &&
-          loaded.effectiveTierKey.trim().length > 0 &&
-          typeof loaded.effectiveTierLabel === "string" &&
-          loaded.effectiveTierLabel.trim().length > 0
-        ) {
-          decisionRelationshipStage = {
-            tierKey: loaded.effectiveTierKey.trim(),
-            label: loaded.effectiveTierLabel.trim(),
-            summary: (loaded.effectiveTierPrompt ?? "").trim(),
-          };
-        }
-      }
-    } catch {
-      console.warn(
-        `[RELATIONSHIP] context load failed for turn ${work.turn.id}; continuing without relationship context`,
-      );
-    }
-  }
 
   decisions: if (patterns.length > 0 || articleShareAsked) {
     const state = decisionState(history, work.messages, decisionRelationshipStage);

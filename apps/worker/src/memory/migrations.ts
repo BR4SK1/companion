@@ -678,4 +678,36 @@ export const memoryMigrations: readonly Migration[] = [
       );
     `,
   },
+  {
+    id: "0038_memory_core_memory",
+    sql: `
+      -- Authored, stage-gated core backstory kept distinct from rolling
+      -- conversation observations so permanent background memories never
+      -- crowd out or get evicted by learned conversation observations or
+      -- observation profiles.
+      CREATE TABLE memory_core_memory (
+        id text PRIMARY KEY,
+        subject_id text NOT NULL REFERENCES memory_subject (id),
+        claim text NOT NULL CHECK (length(trim(claim)) > 0),
+        topics text[] NOT NULL DEFAULT '{}',
+        min_tier_position integer NOT NULL DEFAULT 0 CHECK (min_tier_position >= 0),
+        enabled boolean NOT NULL DEFAULT true,
+        content_hash text NOT NULL,
+        embedding vector(768),
+        embedding_content_hash text,
+        embedding_input_version text,
+        embedding_model text,
+        embedding_model_revision text,
+        embedding_code_revision text,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX memory_core_memory_active_idx
+        ON memory_core_memory (subject_id, min_tier_position)
+        WHERE enabled = true;
+      CREATE INDEX memory_core_memory_search_idx
+        ON memory_core_memory USING gin (to_tsvector('english', claim))
+        WHERE enabled = true;
+    `,
+  },
 ];

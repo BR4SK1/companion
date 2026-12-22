@@ -77,6 +77,7 @@ import {
   DEFAULT_RECALL_MAX_ASSISTANT_CONVERSATION_SHARE,
   recallCanonicalDetailed,
 } from "./memory/recall.ts";
+import { recallCoreMemories } from "./memory/core-memories.ts";
 import {
   buildCanonicalMemoryContextForPrompt,
   renderProfileSection,
@@ -401,7 +402,7 @@ async function main(): Promise<void> {
 
       // Per-turn memory context. Every section degrades independently: a
       // failed section logs a warning and the turn continues with the rest.
-      loadMemoryContext = async ({ turnId, turnAttempt, userText, history, referenceTime }) => {
+      loadMemoryContext = async ({ turnId, turnAttempt, userText, history, referenceTime, effectiveTierPosition }) => {
         const now = referenceTime;
         const profileSubjects = configuration.subjects.filter(
           (subject) => subject.profileEnabled,
@@ -435,32 +436,64 @@ async function main(): Promise<void> {
                 recentRecallHistory.length = 0;
               }
               const recentlyRecalledIds = new Set(recentRecallHistory.flat());
-              const detailedRecall = await recallCanonicalDetailed(pool, memoryConfig, {
-                query: recallQuery,
-                referenceTime: now,
-                limit: memoryConfig.recallLimit,
-                maxChars: memoryConfig.recallMaxChars,
-                timezone: configuration.behavior.timezone,
-                excludeTurnIds,
-                minAgeMs: memoryConfig.recallMinAgeMs,
-                maxAssistantShare: DEFAULT_RECALL_MAX_ASSISTANT_CONVERSATION_SHARE,
-                maxArticleShare: DEFAULT_RECALL_MAX_ARTICLE_SHARE,
-                deduplicateClaims: true,
-                ...(liveRecallEmbeddingClient !== undefined
-                  ? { embeddingClient: liveRecallEmbeddingClient }
-                  : {}),
-                ...(recentlyRecalledIds.size > 0 ? { recentlyRecalledIds } : {}),
-                log: (message) => console.log(message),
-              });
+              let sharedQueryVector: readonly number[] | undefined;
+              if (liveRecallEmbeddingClient !== undefined) {
+                try {
+                  const [vec] = await liveRecallEmbeddingClient.embed([recallQuery], "query");
+                  if (vec !== undefined) sharedQueryVector = vec;
+                } catch (error) {
+                  console.log(
+                    `[MEMORY] live semantic query embedding failed (${memoryErrorCategory(error)}); falling back to lexical recall`,
+                  );
+                }
+              }
+              const [detailedRecall, coreMemories] = await Promise.all([
+                recallCanonicalDetailed(pool, memoryConfig, {
+                  query: recallQuery,
+                  referenceTime: now,
+                  limit: memoryConfig.recallLimit,
+                  maxChars: memoryConfig.recallMaxChars,
+                  timezone: configuration.behavior.timezone,
+                  excludeTurnIds,
+                  minAgeMs: memoryConfig.recallMinAgeMs,
+                  maxAssistantShare: DEFAULT_RECALL_MAX_ASSISTANT_CONVERSATION_SHARE,
+                  maxArticleShare: DEFAULT_RECALL_MAX_ARTICLE_SHARE,
+                  deduplicateClaims: true,
+                  ...(sharedQueryVector !== undefined
+                    ? { queryVector: sharedQueryVector }
+                    : {}),
+                  ...(recentlyRecalledIds.size > 0 ? { recentlyRecalledIds } : {}),
+                  log: (message) => console.log(message),
+                }),
+                recallCoreMemories(pool, {
+                  query: recallQuery,
+                  maxTierPosition: effectiveTierPosition ?? 0,
+                  ...(sharedQueryVector !== undefined
+                    ? { queryVector: sharedQueryVector }
+                    : {}),
+                  ...(recentlyRecalledIds.size > 0 ? { recentlyRecalledIds } : {}),
+                  log: (message) => console.log(message),
+                }).catch((error) => {
+                  console.warn(
+                    `[MEMORY] core-memory recall failed (continuing without it): ${memoryErrorCategory(error)}`,
+                  );
+                  return [];
+                }),
+              ]);
               const recall = detailedRecall.response;
-              if (recall.results.length > 0) {
-                recentRecallHistory.push(recall.results.map((item) => item.id));
+              const recalledIds = [
+                ...recall.results.map((item) => item.id),
+                ...coreMemories.map((item) => `core:${item.id}`),
+              ];
+              if (recalledIds.length > 0) {
+                recentRecallHistory.push(recalledIds);
                 while (recentRecallHistory.length > RECENT_RECALL_WINDOW_TURNS) {
                   recentRecallHistory.shift();
                 }
               }
               memoryContext = buildCanonicalMemoryContextForPrompt({
                 items: recall.results,
+                coreMemories,
                 now,
                 subjectLabels: {
                   user: configuration.userSubject.sourceLabel,
@@ -928,6 +961,7 @@ async function main(): Promise<void> {
                 effectiveTierKey: summary.effectiveTier.key,
                 effectiveTierLabel: summary.effectiveTier.label,
                 effectiveTierPrompt: summary.effectiveTier.prompt,
+                effectiveTierPosition: summary.effectiveTier.position,
               };
             },
             ...(provisionedRelationshipStore !== undefined

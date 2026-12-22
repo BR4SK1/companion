@@ -19,6 +19,7 @@ test("worker startup and migration-only command share the complete ordered schem
       "0004_memory_semantic_shadow",
       "0021_memory_operation_turn_attribution",
       "0037_memory_temporal_output_failure",
+      "0038_memory_core_memory",
       "0006_engagement_assessment",
       "0007_article_work",
       "0008_article_share_and_evidence",

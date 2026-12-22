@@ -64,6 +64,7 @@ import { getIngestState } from "./facts.ts";
 import { memoryErrorCategory } from "./errors.ts";
 import { createEmbeddingClient } from "./embeddings.ts";
 import { reconcileSemanticEmbeddingBatch, runSemanticShadowRecall } from "./semantic-store.ts";
+import { reconcileCoreMemoryEmbeddings } from "./core-memories.ts";
 import { createSemanticScheduler } from "./semantic-scheduler.ts";
 import type { CanonicalRecallCandidate } from "./recall.ts";
 import type { RecallMode } from "./recall-time.ts";
@@ -235,6 +236,10 @@ export function startMemoryRuntime(deps: MemoryRuntimeDeps): MemoryRuntime {
       const result = await reconcileSemanticEmbeddingBatch({ pool, client: embeddingClient });
       if (result.selected > 0) {
         log(`[MEMORY] semantic embedding reconciliation: selected=${String(result.selected)} stored=${String(result.stored)} failed=${String(result.failed)}`);
+      }
+      const coreResult = await reconcileCoreMemoryEmbeddings({ pool, client: embeddingClient });
+      if (coreResult.selected > 0) {
+        log(`[MEMORY] core-memory embedding reconciliation: selected=${String(coreResult.selected)} stored=${String(coreResult.stored)} failed=${String(coreResult.failed)}`);
       }
     },
     compare: (request) => runSemanticShadowRecall({

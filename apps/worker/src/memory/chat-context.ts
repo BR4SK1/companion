@@ -10,7 +10,7 @@
  * that renders nothing contributes no chunk at all.
  */
 
-import type { CanonicalRecallItem, ObservationProfile } from "./types.ts";
+import type { CanonicalRecallItem, CoreMemoryRecallItem, ObservationProfile } from "./types.ts";
 
 const MEMORY_MAX_CONTENT_LENGTH = 1000;
 
@@ -67,6 +67,7 @@ function formatMemoryContent(content: string): string {
 
 export interface BuildCanonicalMemoryContextInput {
   readonly items: readonly CanonicalRecallItem[];
+  readonly coreMemories?: readonly CoreMemoryRecallItem[];
   readonly now?: Date;
   /**
    * Optional configured display labels for user and assistant subjects (from
@@ -114,8 +115,22 @@ const USER_CONTEXT_HEADER =
 const ATTRIBUTED_CONTEXT_HEADER =
   "Use these memories as background context. Each item is tagged with whose it is and where it came from: an item marked as the assistant's own is the assistant's recorded reaction or interest — never present it as the user's memory, preference, or biography, and an item marked as from an article reflects a noted reaction to that article, not a verified claim or the full article. Reference them naturally when relevant — do not force them into conversation.";
 
+function renderCoreMemoryLines(coreMemories: readonly CoreMemoryRecallItem[]): string[] {
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const item of coreMemories) {
+    if (seen.has(item.id)) continue;
+    const text = typeof item.claim === "string" ? item.claim.trim() : "";
+    if (!text) continue;
+    seen.add(item.id);
+    lines.push(`- ${formatMemoryContent(text)}`);
+  }
+  return lines;
+}
+
 function renderLabeledMemoryContext(
   items: readonly CanonicalRecallItem[],
+  coreMemories: readonly CoreMemoryRecallItem[],
   now: Date,
   labels: { readonly user?: string; readonly assistant?: string },
 ): string {
@@ -149,8 +164,10 @@ function renderLabeledMemoryContext(
     }
   }
 
+  const coreLines = renderCoreMemoryLines(coreMemories);
+
   const headerParts = [
-    `Use these memories as background context, respecting who each memory belongs to. Items under "About ${userLabel}" are about the user — never claim them as your own. Items under "About you (${assistantLabel})" are your own memories, preferences, or experiences — never attribute them to ${userLabel}.`,
+    `Use these memories as background context, respecting who each memory belongs to. Items under "About ${userLabel}" are about the user — never claim them as your own. Items under "About you (${assistantLabel})" or "Your background memories" are your own memories, preferences, or experiences — never attribute them to ${userLabel}.`,
   ];
   if (hasArticle) {
     headerParts.push(
@@ -169,15 +186,18 @@ function renderLabeledMemoryContext(
   if (relationshipLines.length > 0) {
     sections.push("About your relationship:", ...relationshipLines);
   }
+  if (coreLines.length > 0) {
+    sections.push(
+      "Your background memories (timeless personal history — only share if it naturally fits, never treat as recent events):",
+      ...coreLines,
+    );
+  }
   return sections.join("\n");
 }
 
 /**
  * Render canonical recall results (production facts + active observations)
- * as context for the prompt. When `subjectLabels` is supplied, items are
- * grouped into explicit per-owner sections (`About <user>` vs `About you`)
- * to prevent speaker-attribution swaps. Otherwise the legacy flat shape is
- * kept with per-item attribution tags.
+ * and optional timeless authored core memories as context for the prompt.
  */
 export function buildCanonicalMemoryContextForPrompt(
   input: BuildCanonicalMemoryContextInput,
@@ -186,12 +206,15 @@ export function buildCanonicalMemoryContextForPrompt(
   const items = (input.items ?? []).filter(
     (item) => typeof item.claim === "string" && item.claim.trim().length > 0,
   );
-  if (items.length === 0) {
+  const coreMemories = (input.coreMemories ?? []).filter(
+    (item) => typeof item.claim === "string" && item.claim.trim().length > 0,
+  );
+  if (items.length === 0 && coreMemories.length === 0) {
     return undefined;
   }
 
   if (input.subjectLabels !== undefined) {
-    return renderLabeledMemoryContext(items, now, input.subjectLabels);
+    return renderLabeledMemoryContext(items, coreMemories, now, input.subjectLabels);
   }
 
   const renderedIds = new Set<string>();
@@ -210,11 +233,22 @@ export function buildCanonicalMemoryContextForPrompt(
     factLines.push(`- (${item.type})${tag} [${age}] ${formatted}`);
   }
 
-  return [
+  const coreLines = renderCoreMemoryLines(coreMemories);
+  if (coreLines.length > 0) needsAttribution = true;
+
+  const sections: string[] = [
     needsAttribution ? ATTRIBUTED_CONTEXT_HEADER : USER_CONTEXT_HEADER,
-    "Relevant facts:",
-    ...factLines,
-  ].join("\n");
+  ];
+  if (factLines.length > 0) {
+    sections.push("Relevant facts:", ...factLines);
+  }
+  if (coreLines.length > 0) {
+    sections.push(
+      "Your background memories (timeless personal history — only share if it naturally fits, never treat as recent events):",
+      ...coreLines,
+    );
+  }
+  return sections.join("\n");
 }
 
 export interface ProfileSectionInput {

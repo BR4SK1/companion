@@ -644,6 +644,8 @@ export interface RecallCanonicalOptions {
   readonly deduplicateClaims?: boolean;
   /** Optional embedding client for live pgvector hybrid retrieval (degrades to lexical on error). */
   readonly embeddingClient?: EmbeddingClient;
+  /** Optional pre-computed query vector to share one embedding call across recall surfaces. */
+  readonly queryVector?: readonly number[];
   /** Item IDs surfaced in the immediately preceding chat turns (receive a soft cooldown penalty). */
   readonly recentlyRecalledIds?: ReadonlySet<string>;
   readonly log?: (message: string) => void;
@@ -697,9 +699,16 @@ export async function recallCanonicalDetailed(
 
   const usesTextSearch = mode !== "timeline" && !emptyQueryFallback;
 
-  // Live query embedding (best-effort): failures degrade cleanly to lexical-only.
+  // Live query embedding (best-effort): reuse a caller-supplied vector when
+  // available (avoiding duplicate single-flight GPU calls); otherwise embed now.
   let queryVectorLiteral: string | null = null;
-  if (usesTextSearch && input.embeddingClient !== undefined) {
+  if (usesTextSearch && input.queryVector !== undefined) {
+    try {
+      queryVectorLiteral = vectorLiteral(input.queryVector);
+    } catch {
+      queryVectorLiteral = null;
+    }
+  } else if (usesTextSearch && input.embeddingClient !== undefined) {
     const embedText = keywordSource.trim();
     if (embedText.length > 0) {
       try {

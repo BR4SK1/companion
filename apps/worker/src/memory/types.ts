@@ -512,6 +512,17 @@ export interface CanonicalRecallItem {
   readonly score: number;
 }
 
+export interface CoreMemoryRecallItem {
+  readonly id: string;
+  readonly subject: string;
+  readonly subjectRole: "user" | "assistant" | "relationship";
+  readonly claim: string;
+  readonly topics: readonly string[];
+  readonly minTierPosition: number;
+  readonly score: number;
+  readonly semanticSimilarity?: number;
+}
+
 export interface CanonicalRecallResponse {
   readonly query: {
     readonly referenceTime: string;
