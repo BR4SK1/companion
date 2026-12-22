@@ -563,7 +563,7 @@ export function renderRelationshipContext(summary: RelationshipSummary): string 
     `Stage: ${summary.effectiveTier.label} (base: ${summary.baseTier.label}, movement: ${summary.tierMovement}; familiarity ${(summary.familiarity * 100).toFixed(1)}%).`,
     summary.effectiveTier.prompt,
     summary.effectiveTier.behavioralGuidance,
-    `Reply length: before replying, think carefully through who said or did what in the recent conversation and how it connects to your memories and live state; keep this reply concise and natural for texting (1–2 short paragraphs unless the topic genuinely calls for more, aiming for at most about ${String(mainReplyMaxTokensForSummary(summary))} output tokens).`,
+    `Reply length: keep this reply concise and natural for texting (1–2 short paragraphs unless the topic genuinely calls for more, aiming for at most about ${String(mainReplyMaxTokensForSummary(summary))} output tokens).`,
   ];
   return lines.join("\n");
 }

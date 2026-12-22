@@ -64,6 +64,8 @@ const SEMANTIC_NOISE_FLOOR = 0.50;
 const SEMANTIC_SCORE_SPAN = 0.35;
 const MIN_SEMANTIC_SIMILARITY = 0.58;
 const MIN_LEXICAL_OVERRIDE = 0.35;
+/** Minimum relevance score for Pass 2 observation backfill so casual turns are not flooded with tangential noise. */
+const OBSERVATION_BACKFILL_MIN_SCORE = 0.25;
 const SEMANTIC_WEIGHT = 0.65;
 const LEXICAL_WEIGHT = 0.35;
 const UNEMBEDDED_LEXICAL_SCALE = 0.75;
@@ -372,11 +374,12 @@ export function selectRecallResults(
   }
 
   // Pass 2: if slots remain unfilled (e.g. consolidated stores with few or no
-  // raw facts), backfill with remaining highest-scoring observations while
-  // still respecting assistant/article caps, dedupe, and character budget.
+  // raw facts), backfill only genuinely relevant observations (score above the
+  // backfill floor) so casual turns are not flooded with low-relevance noise.
   if (results.length < options.limit) {
     for (const candidate of scored) {
       if (results.length >= options.limit) break;
+      if (candidate.score < OBSERVATION_BACKFILL_MIN_SCORE) break;
       const outcome = tryAdd(candidate, false);
       if (outcome === "budget_full") {
         truncatedForBudget = scored.length - results.length;

@@ -775,6 +775,18 @@ describe("chat recall query builder, dedupe, assistant cap, and exclusion filter
     );
     assert.ok(results.some((item) => item.id === "a1"));
     assert.ok(results.some((item) => item.id === "u4"));
+
+    // Low-scoring tangential observations must NOT backfill unused slots.
+    const noisy = [
+      mk("o1", "user", "Direct match one", 0.7),
+      mk("o2", "user", "Direct match two", 0.6),
+      mk("o3", "user", "Direct match three", 0.5),
+      mk("o4", "user", "Direct match four", 0.4),
+      mk("o5", "user", "Tangential noise five", 0.12),
+      mk("o6", "user", "Tangential noise six", 0.09),
+    ];
+    const filtered = selectRecallResults(noisy, { limit: 8, maxChars: 12_000 });
+    assert.equal(filtered.results.length, 4, "weak tangential observations stay out of backfill slots");
   });
 
   it("scales un-embedded lexical candidates conservatively in hybrid mode and filters weak un-embedded hits", async () => {
