@@ -869,7 +869,8 @@ describe("processor: modular assembly with memory, patterns, and trace metadata"
     assert.match(guidanceText, /tactile listening/);
     assert.match(guidanceText, /favorite color/);
     assert.match(guidanceText, /answered 45d ago as "Radiohead"/);
-    assert.match(guidanceText, /Ask one of these questions or bring up/);
+    assert.match(guidanceText, /may naturally ask one of these questions or bring up/);
+    assert.match(guidanceText, /match their low-key mood instead of forcing a question/);
 
     // On a normal chat turn, questions are omitted completely and blank guidance emits no chunk.
     let normalInitiativeCalls = 0;
@@ -902,7 +903,8 @@ describe("processor: modular assembly with memory, patterns, and trace metadata"
       questions: [{ questionKey: "q1", questionText: "Favorite movie?", reason: "unanswered" }],
     });
     assert.match(questionsOnly, /Favorite movie\?/);
-    assert.match(questionsOnly, /Ask one of these questions naturally/);
+    assert.match(questionsOnly, /may naturally ask one of these questions/);
+    assert.match(questionsOnly, /match their low-key mood instead of forcing a question/);
     assert.ok(!questionsOnly.includes("bring up"));
 
     const empty = buildDynamicInitiativePrompt({
@@ -911,5 +913,36 @@ describe("processor: modular assembly with memory, patterns, and trace metadata"
       questions: [],
     });
     assert.equal(empty, null);
+  });
+
+  it("includes relationship_stage in decision state when effective tier metadata is present", async () => {
+    let seenDecisionRequest = null;
+    await processTurnWork(work, baseDeps({
+      loadPatterns: async () => [
+        {
+          id: "concise",
+          selectionDescription: "Short replies.",
+          responseGuidance: "Be concise.",
+          position: 0,
+        },
+      ],
+      loadRelationshipContext: async () => ({
+        context: "Stage: First meeting",
+        baseTierOrdinal: 0,
+        baseTierKey: "first_meeting",
+        effectiveTierKey: "first_meeting",
+        effectiveTierLabel: "First meeting",
+        effectiveTierPrompt: "You just met online.",
+      }),
+      callDecisions: async (request) => {
+        seenDecisionRequest = request;
+        return decisionResponse("concise");
+      },
+    }));
+    assert.deepEqual(seenDecisionRequest.state.relationship_stage, {
+      tier_key: "first_meeting",
+      label: "First meeting",
+      summary: "You just met online.",
+    });
   });
 });

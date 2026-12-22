@@ -914,6 +914,9 @@ async function main(): Promise<void> {
                 context: renderRelationshipContext(summary),
                 baseTierOrdinal: summary.baseTierOrdinal,
                 baseTierKey: summary.baseTier.key,
+                effectiveTierKey: summary.effectiveTier.key,
+                effectiveTierLabel: summary.effectiveTier.label,
+                effectiveTierPrompt: summary.effectiveTier.prompt,
               };
             },
             ...(provisionedRelationshipStore !== undefined

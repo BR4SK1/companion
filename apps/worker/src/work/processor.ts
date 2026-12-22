@@ -302,6 +302,9 @@ export interface TurnProcessorDeps {
         readonly context: string | null;
         readonly baseTierOrdinal: number;
         readonly baseTierKey?: string | null;
+        readonly effectiveTierKey?: string | null;
+        readonly effectiveTierLabel?: string | null;
+        readonly effectiveTierPrompt?: string | null;
       }
   >;
   /** Optional configured scheduled/applied routine state; failures degrade to no context. */
@@ -355,13 +358,36 @@ function sanitizeConversationMessages(
   return sanitized;
 }
 
-/** Conversation state presented to the decision model: the visible thread so far. */
+interface DecisionRelationshipStage {
+  readonly tierKey: string;
+  readonly label: string;
+  readonly summary: string;
+}
+
+/** Conversation state presented to the decision model: the visible thread plus optional relationship stage. */
 function decisionState(
   history: readonly ConversationMessage[],
   turnMessages: readonly ConversationMessage[],
-): { conversation: { role: string; content: string }[] } {
+  relationshipStage?: DecisionRelationshipStage | null,
+): {
+  conversation: { role: string; content: string }[];
+  relationship_stage?: {
+    tier_key: string;
+    label: string;
+    summary: string;
+  };
+} {
   return {
     conversation: sanitizeConversationMessages([...history, ...turnMessages]),
+    ...(relationshipStage !== undefined && relationshipStage !== null
+      ? {
+          relationship_stage: {
+            tier_key: relationshipStage.tierKey,
+            label: relationshipStage.label,
+            summary: relationshipStage.summary,
+          },
+        }
+      : {}),
   };
 }
 
@@ -566,8 +592,45 @@ export async function processTurnWork(
   }
   const articleShareAsked = articleCandidates.length > 0;
 
+  // Relationship context is independently optional and degrading, like the
+  // other domain-owned context loaders. Loaded before decisions so pattern and
+  // prompt-module selection can respect the current familiarity stage rather
+  // than guessing from message text alone.
+  let relationshipChunk: string | null = null;
+  let relationshipBaseTierOrdinal: number | undefined;
+  let relationshipBaseTierKey: string | null = null;
+  let decisionRelationshipStage: DecisionRelationshipStage | null = null;
+  if (deps.loadRelationshipContext !== undefined) {
+    try {
+      const loaded = await deps.loadRelationshipContext(work.turn.id, attemptReferenceTime);
+      if (typeof loaded === "string" || loaded === null) {
+        relationshipChunk = loaded;
+      } else {
+        relationshipChunk = loaded.context;
+        relationshipBaseTierOrdinal = loaded.baseTierOrdinal;
+        relationshipBaseTierKey = loaded.baseTierKey ?? null;
+        if (
+          typeof loaded.effectiveTierKey === "string" &&
+          loaded.effectiveTierKey.trim().length > 0 &&
+          typeof loaded.effectiveTierLabel === "string" &&
+          loaded.effectiveTierLabel.trim().length > 0
+        ) {
+          decisionRelationshipStage = {
+            tierKey: loaded.effectiveTierKey.trim(),
+            label: loaded.effectiveTierLabel.trim(),
+            summary: (loaded.effectiveTierPrompt ?? "").trim(),
+          };
+        }
+      }
+    } catch {
+      console.warn(
+        `[RELATIONSHIP] context load failed for turn ${work.turn.id}; continuing without relationship context`,
+      );
+    }
+  }
+
   decisions: if (patterns.length > 0 || articleShareAsked) {
-    const state = decisionState(history, work.messages);
+    const state = decisionState(history, work.messages, decisionRelationshipStage);
     const articleQuestion = articleShareAsked
       ? buildArticleShareQuestion(articleCandidates)
       : undefined;
@@ -853,31 +916,6 @@ export async function processTurnWork(
     });
   }
 
-  // Relationship context is independently optional and degrading, like the
-  // other domain-owned context loaders. It contains only runtime-configured
-  // labels, thresholds, prompts, and answer-bank content. The loaded base
-  // tier ordinal (when the loader supplies one) drives the main reply
-  // output budget below; a legacy string/null return carries no ordinal.
-  let relationshipChunk: string | null = null;
-  let relationshipBaseTierOrdinal: number | undefined;
-  let relationshipBaseTierKey: string | null = null;
-  if (deps.loadRelationshipContext !== undefined) {
-    try {
-      const loaded = await deps.loadRelationshipContext(work.turn.id, attemptReferenceTime);
-      if (typeof loaded === "string" || loaded === null) {
-        relationshipChunk = loaded;
-      } else {
-        relationshipChunk = loaded.context;
-        relationshipBaseTierOrdinal = loaded.baseTierOrdinal;
-        relationshipBaseTierKey = loaded.baseTierKey ?? null;
-      }
-    } catch {
-      console.warn(
-        `[RELATIONSHIP] context load failed for turn ${work.turn.id}; continuing without relationship context`,
-      );
-    }
-  }
-
   // Routine context is also optional and reactive-only. It is read near chat
   // assembly so a newly scheduled unavailable state can inform this still-
   // running reply; a transition after this snapshot cannot retroactively alter
@@ -937,7 +975,7 @@ export async function processTurnWork(
           ...(deps.decisionModelPool !== undefined
             ? { decisionModelPool: deps.decisionModelPool }
             : {}),
-          state: decisionState(history, work.messages),
+          state: decisionState(history, work.messages, decisionRelationshipStage),
           modules,
           context: {
             credentials: moduleServices.promptModuleCredentials ?? {},
