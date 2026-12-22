@@ -68,6 +68,16 @@ function formatMemoryContent(content: string): string {
 export interface BuildCanonicalMemoryContextInput {
   readonly items: readonly CanonicalRecallItem[];
   readonly now?: Date;
+  /**
+   * Optional configured display labels for user and assistant subjects (from
+   * `memory_subject.source_label`). When supplied, recall renders explicit
+   * per-owner sections so user facts, assistant facts, and article reactions
+   * cannot be conflated. When omitted, the legacy flat shape is preserved.
+   */
+  readonly subjectLabels?: {
+    readonly user?: string;
+    readonly assistant?: string;
+  };
 }
 
 /**
@@ -104,12 +114,70 @@ const USER_CONTEXT_HEADER =
 const ATTRIBUTED_CONTEXT_HEADER =
   "Use these memories as background context. Each item is tagged with whose it is and where it came from: an item marked as the assistant's own is the assistant's recorded reaction or interest — never present it as the user's memory, preference, or biography, and an item marked as from an article reflects a noted reaction to that article, not a verified claim or the full article. Reference them naturally when relevant — do not force them into conversation.";
 
+function renderLabeledMemoryContext(
+  items: readonly CanonicalRecallItem[],
+  now: Date,
+  labels: { readonly user?: string; readonly assistant?: string },
+): string {
+  const userLabel = labels.user?.trim() || "the user";
+  const assistantLabel = labels.assistant?.trim() || "you";
+
+  const userLines: string[] = [];
+  const assistantLines: string[] = [];
+  const relationshipLines: string[] = [];
+  const renderedIds = new Set<string>();
+  let hasArticle = false;
+
+  for (const item of items) {
+    if (renderedIds.has(item.id)) continue;
+    renderedIds.add(item.id);
+    const articleTag = item.sourceType === "article" ? " [from an article]" : "";
+    if (item.sourceType === "article") hasArticle = true;
+    const observedAt = new Date(item.observedAt);
+    const agePart = item.undated === true
+      ? ""
+      : ` [${Number.isNaN(observedAt.getTime()) ? "unknown" : formatAgeShort(observedAt, now)}]`;
+    const formatted = formatMemoryContent(item.claim);
+    const line = `- (${item.type})${articleTag}${agePart} ${formatted}`;
+
+    if (item.subjectRole === "assistant") {
+      assistantLines.push(line);
+    } else if (item.subjectRole === "relationship") {
+      relationshipLines.push(line);
+    } else {
+      userLines.push(line);
+    }
+  }
+
+  const headerParts = [
+    `Use these memories as background context, respecting who each memory belongs to. Items under "About ${userLabel}" are about the user — never claim them as your own. Items under "About you (${assistantLabel})" are your own memories, preferences, or experiences — never attribute them to ${userLabel}.`,
+  ];
+  if (hasArticle) {
+    headerParts.push(
+      "Items marked [from an article] reflect a noted reaction to an article, not a verified claim or the full article.",
+    );
+  }
+  headerParts.push("Reference memories naturally only when relevant — do not force them into conversation.");
+
+  const sections: string[] = [headerParts.join(" ")];
+  if (userLines.length > 0) {
+    sections.push(`About ${userLabel} (the user):`, ...userLines);
+  }
+  if (assistantLines.length > 0) {
+    sections.push(`About you (${assistantLabel}):`, ...assistantLines);
+  }
+  if (relationshipLines.length > 0) {
+    sections.push("About your relationship:", ...relationshipLines);
+  }
+  return sections.join("\n");
+}
+
 /**
  * Render canonical recall results (production facts + active observations)
- * as context for the prompt. Attribution is honest per item: the header
- * stays the plain user-specific-context form only when every rendered item
- * is a user-role, conversation-sourced memory; any assistant-attributed or
- * article-sourced item switches the header to the attributed form above.
+ * as context for the prompt. When `subjectLabels` is supplied, items are
+ * grouped into explicit per-owner sections (`About <user>` vs `About you`)
+ * to prevent speaker-attribution swaps. Otherwise the legacy flat shape is
+ * kept with per-item attribution tags.
  */
 export function buildCanonicalMemoryContextForPrompt(
   input: BuildCanonicalMemoryContextInput,
@@ -120,6 +188,10 @@ export function buildCanonicalMemoryContextForPrompt(
   );
   if (items.length === 0) {
     return undefined;
+  }
+
+  if (input.subjectLabels !== undefined) {
+    return renderLabeledMemoryContext(items, now, input.subjectLabels);
   }
 
   const renderedIds = new Set<string>();

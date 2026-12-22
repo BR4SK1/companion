@@ -499,6 +499,8 @@ export interface CanonicalRecallItem {
   readonly consequence?: string;
   readonly topics: readonly string[];
   readonly observedAt: string;
+  /** When true, omit relative age tags when rendering timeless authored memories. */
+  readonly undated?: boolean;
   readonly explicitness?: string;
   readonly evidenceStrength?: string;
   readonly supportCount?: number;

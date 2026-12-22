@@ -73,7 +73,8 @@ import {
 import { startMemoryRuntime, recordMemoryOperation, type SemanticShadowRequest } from "./memory/runtime.ts";
 import {
   buildRecallQuery,
-  DEFAULT_RECALL_MAX_ASSISTANT_SHARE,
+  DEFAULT_RECALL_MAX_ARTICLE_SHARE,
+  DEFAULT_RECALL_MAX_ASSISTANT_CONVERSATION_SHARE,
   recallCanonicalDetailed,
 } from "./memory/recall.ts";
 import {
@@ -428,6 +429,11 @@ async function main(): Promise<void> {
                   .filter((id): id is string => id !== null),
               ];
               const recallStartedAt = new Date();
+              // Reset turn cooldown at the start of a fresh thread (empty history)
+              // so prior threads or non-production resets never suppress recall.
+              if ((history?.length ?? 0) === 0) {
+                recentRecallHistory.length = 0;
+              }
               const recentlyRecalledIds = new Set(recentRecallHistory.flat());
               const detailedRecall = await recallCanonicalDetailed(pool, memoryConfig, {
                 query: recallQuery,
@@ -437,7 +443,8 @@ async function main(): Promise<void> {
                 timezone: configuration.behavior.timezone,
                 excludeTurnIds,
                 minAgeMs: memoryConfig.recallMinAgeMs,
-                maxAssistantShare: DEFAULT_RECALL_MAX_ASSISTANT_SHARE,
+                maxAssistantShare: DEFAULT_RECALL_MAX_ASSISTANT_CONVERSATION_SHARE,
+                maxArticleShare: DEFAULT_RECALL_MAX_ARTICLE_SHARE,
                 deduplicateClaims: true,
                 ...(liveRecallEmbeddingClient !== undefined
                   ? { embeddingClient: liveRecallEmbeddingClient }
@@ -455,6 +462,10 @@ async function main(): Promise<void> {
               memoryContext = buildCanonicalMemoryContextForPrompt({
                 items: recall.results,
                 now,
+                subjectLabels: {
+                  user: configuration.userSubject.sourceLabel,
+                  assistant: configuration.assistantSubject.sourceLabel,
+                },
               });
               recallFactKeys = recall.results
                 .filter((item) => item.type === "fact")

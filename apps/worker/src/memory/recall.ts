@@ -48,8 +48,12 @@ const DEFAULT_MAX_CHARS = 12_000;
 const MAX_MAX_CHARS = 96_000;
 /** Observations hold at most half the response slots. */
 const MAX_OBSERVATION_SHARE = 0.5;
-/** Default cap on assistant-role items in chat recall (e.g. max 2 of 8). */
+/** Default cap on assistant-role items in chat recall (legacy 2 of 8). */
 export const DEFAULT_RECALL_MAX_ASSISTANT_SHARE = 0.25;
+/** Chat recall cap on assistant-role conversation/personal items (e.g. max 4 of 8). */
+export const DEFAULT_RECALL_MAX_ASSISTANT_CONVERSATION_SHARE = 0.5;
+/** Chat recall cap on article-sourced items so articles never crowd out personal memory (e.g. max 2 of 8). */
+export const DEFAULT_RECALL_MAX_ARTICLE_SHARE = 0.25;
 
 /**
  * Calibrated for Nomic Embed Text v1.5 cosine similarity: unrelated English
@@ -62,9 +66,32 @@ const MIN_SEMANTIC_SIMILARITY = 0.58;
 const MIN_LEXICAL_OVERRIDE = 0.35;
 const SEMANTIC_WEIGHT = 0.65;
 const LEXICAL_WEIGHT = 0.35;
+const UNEMBEDDED_LEXICAL_SCALE = 0.65;
 const LEXICAL_SATURATION_K = 0.05;
 /** Soft penalty for memories surfaced in the immediately preceding chat turns. */
 export const RECENT_RECALL_PENALTY = 0.25;
+const RECENT_RECALL_HIGH_RELEVANCE_FLOOR = 0.55;
+const RECENT_RECALL_DIRECT_MATCH_CEILING = 0.75;
+const RECENT_RECALL_MIN_PENALTY = 0.03;
+
+/**
+ * Relevance-attenuated recent-recall cooldown: background/tangential items get
+ * the full penalty to avoid repetitive surfacing, while direct high-relevance
+ * answers to explicit follow-up questions keep a minimal tie-breaker so
+ * multi-turn factual continuity is never broken.
+ */
+export function recentRecallPenalty(relevance: number): number {
+  if (!Number.isFinite(relevance) || relevance <= RECENT_RECALL_HIGH_RELEVANCE_FLOOR) {
+    return RECENT_RECALL_PENALTY;
+  }
+  if (relevance >= RECENT_RECALL_DIRECT_MATCH_CEILING) {
+    return RECENT_RECALL_MIN_PENALTY;
+  }
+  const t =
+    (relevance - RECENT_RECALL_HIGH_RELEVANCE_FLOOR) /
+    (RECENT_RECALL_DIRECT_MATCH_CEILING - RECENT_RECALL_HIGH_RELEVANCE_FLOOR);
+  return RECENT_RECALL_PENALTY - t * (RECENT_RECALL_PENALTY - RECENT_RECALL_MIN_PENALTY);
+}
 
 const CLAIM_STOP_WORDS = new Set([
   "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
@@ -257,13 +284,14 @@ export function selectRecallResults(
     readonly limit: number;
     readonly maxChars: number;
     readonly maxAssistantShare?: number;
+    readonly maxArticleShare?: number;
     readonly deduplicateClaims?: boolean;
   },
 ): {
   readonly results: readonly CanonicalRecallItem[];
   readonly truncatedForBudget: number;
 } {
-  const maxObservations = Math.max(
+  const maxObservationsFirstPass = Math.max(
     1,
     Math.ceil(options.limit * MAX_OBSERVATION_SHARE),
   );
@@ -271,28 +299,45 @@ export function selectRecallResults(
     options.maxAssistantShare !== undefined
       ? Math.max(1, Math.floor(options.limit * options.maxAssistantShare))
       : undefined;
+  const maxArticleItems =
+    options.maxArticleShare !== undefined
+      ? Math.max(1, Math.floor(options.limit * options.maxArticleShare))
+      : undefined;
   const deduplicate = options.deduplicateClaims === true;
 
   const results: CanonicalRecallItem[] = [];
+  const includedIds = new Set<string>();
   let usedChars = 0;
   let observationCount = 0;
   let assistantCount = 0;
+  let articleCount = 0;
   let truncatedForBudget = 0;
 
-  for (const candidate of scored) {
-    if (results.length >= options.limit) break;
+  const tryAdd = (
+    candidate: ScoredRecallCandidate,
+    enforceObservationCap: boolean,
+  ): "added" | "skipped" | "budget_full" => {
+    if (includedIds.has(candidate.item.id)) return "skipped";
     if (
+      enforceObservationCap &&
       candidate.item.type === "observation" &&
-      observationCount >= maxObservations
+      observationCount >= maxObservationsFirstPass
     ) {
-      continue;
+      return "skipped";
     }
     if (
       maxAssistantItems !== undefined &&
       candidate.item.subjectRole === "assistant" &&
       assistantCount >= maxAssistantItems
     ) {
-      continue;
+      return "skipped";
+    }
+    if (
+      maxArticleItems !== undefined &&
+      candidate.item.sourceType === "article" &&
+      articleCount >= maxArticleItems
+    ) {
+      return "skipped";
     }
     if (
       deduplicate &&
@@ -302,16 +347,42 @@ export function selectRecallResults(
           areClaimsNearDuplicate(existing.claim, candidate.item.claim),
       )
     ) {
-      continue;
+      return "skipped";
     }
     if (results.length > 0 && usedChars + candidate.chars > options.maxChars) {
-      truncatedForBudget = scored.length - results.length;
-      break;
+      return "budget_full";
     }
     results.push(candidate.item);
+    includedIds.add(candidate.item.id);
     usedChars += candidate.chars;
     if (candidate.item.type === "observation") observationCount += 1;
     if (candidate.item.subjectRole === "assistant") assistantCount += 1;
+    if (candidate.item.sourceType === "article") articleCount += 1;
+    return "added";
+  };
+
+  // Pass 1: reserve room for atomic facts by capping observations at half the limit.
+  for (const candidate of scored) {
+    if (results.length >= options.limit) break;
+    const outcome = tryAdd(candidate, true);
+    if (outcome === "budget_full") {
+      truncatedForBudget = scored.length - results.length;
+      return { results, truncatedForBudget };
+    }
+  }
+
+  // Pass 2: if slots remain unfilled (e.g. consolidated stores with few or no
+  // raw facts), backfill with remaining highest-scoring observations while
+  // still respecting assistant/article caps, dedupe, and character budget.
+  if (results.length < options.limit) {
+    for (const candidate of scored) {
+      if (results.length >= options.limit) break;
+      const outcome = tryAdd(candidate, false);
+      if (outcome === "budget_full") {
+        truncatedForBudget = scored.length - results.length;
+        break;
+      }
+    }
   }
 
   return { results, truncatedForBudget };
@@ -562,8 +633,10 @@ export interface RecallCanonicalOptions {
   readonly excludeTurnIds?: readonly string[];
   /** Exclude facts/observations observed more recently than `referenceTime - minAgeMs`. */
   readonly minAgeMs?: number;
-  /** Cap assistant-role items as a share of `limit` (e.g. 0.25 => max 2 of 8). */
+  /** Cap assistant-role items as a share of `limit` (e.g. 0.5 => max 4 of 8). */
   readonly maxAssistantShare?: number;
+  /** Cap article-sourced items as a share of `limit` (e.g. 0.25 => max 2 of 8). */
+  readonly maxArticleShare?: number;
   /** Deduplicate near-identical claims for the same subject before filling `limit`. */
   readonly deduplicateClaims?: boolean;
   /** Optional embedding client for live pgvector hybrid retrieval (degrades to lexical on error). */
@@ -920,11 +993,20 @@ export async function recallCanonicalDetailed(
   ): number | null => {
     if (!usesTextSearch) return 0;
     const lexRel = normalizedLexicalScore(rawTextScore);
-    if (semanticUsed && similarity !== null) {
-      if (similarity < MIN_SEMANTIC_SIMILARITY && lexRel < MIN_LEXICAL_OVERRIDE) {
+    if (semanticUsed) {
+      if (similarity !== null) {
+        if (similarity < MIN_SEMANTIC_SIMILARITY && lexRel < MIN_LEXICAL_OVERRIDE) {
+          return null;
+        }
+        return SEMANTIC_WEIGHT * normalizedSemanticScore(similarity) + LEXICAL_WEIGHT * lexRel;
+      }
+      // Un-embedded items in hybrid mode: require a strong lexical match and
+      // scale conservatively so they stay comparable to hybrid scores instead
+      // of unfairly outranking embedded semantic matches.
+      if (lexRel < MIN_LEXICAL_OVERRIDE) {
         return null;
       }
-      return SEMANTIC_WEIGHT * normalizedSemanticScore(similarity) + LEXICAL_WEIGHT * lexRel;
+      return lexRel * UNEMBEDDED_LEXICAL_SCALE;
     }
     return lexRel;
   };
@@ -936,7 +1018,7 @@ export async function recallCanonicalDetailed(
       recencyBoost(row.observed_at, request.referenceTime, config.canonicalRecencyHalfLifeDays) *
       config.canonicalRecencyWeight;
     const evidence = evidenceBoost("fact", row.explicitness);
-    const penalty = recentlyRecalledIds?.has(row.fact_key) ? RECENT_RECALL_PENALTY : 0;
+    const penalty = recentlyRecalledIds?.has(row.fact_key) ? recentRecallPenalty(relevance) : 0;
     const totalScore = Math.max(0, relevance + recency + evidence - penalty);
     const item: CanonicalRecallItem = {
       type: "fact",
@@ -975,7 +1057,9 @@ export async function recallCanonicalDetailed(
       recencyBoost(row.last_observed_at, request.referenceTime, config.canonicalRecencyHalfLifeDays) *
       config.canonicalRecencyWeight;
     const evidence = evidenceBoost("observation", undefined, row.evidence_strength);
-    const penalty = recentlyRecalledIds?.has(row.canonical_observation_id) ? RECENT_RECALL_PENALTY : 0;
+    const penalty = recentlyRecalledIds?.has(row.canonical_observation_id)
+      ? recentRecallPenalty(relevance)
+      : 0;
     const totalScore = Math.max(0, relevance + recency + evidence - penalty);
     const item: CanonicalRecallItem = {
       type: "observation",
@@ -1014,6 +1098,9 @@ export async function recallCanonicalDetailed(
     maxChars: request.maxChars,
     ...(input.maxAssistantShare !== undefined
       ? { maxAssistantShare: input.maxAssistantShare }
+      : {}),
+    ...(input.maxArticleShare !== undefined
+      ? { maxArticleShare: input.maxArticleShare }
       : {}),
     ...(input.deduplicateClaims !== undefined
       ? { deduplicateClaims: input.deduplicateClaims }

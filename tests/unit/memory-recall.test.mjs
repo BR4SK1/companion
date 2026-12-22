@@ -16,10 +16,13 @@ import {
   normalizeRecallInput,
   recallCanonicalDetailed,
   recencyBoost,
+  recentRecallPenalty,
   RECENT_RECALL_PENALTY,
   sanitizeTextQuery,
   selectRecallResults,
   DEFAULT_RECALL_LIMIT,
+  DEFAULT_RECALL_MAX_ARTICLE_SHARE,
+  DEFAULT_RECALL_MAX_ASSISTANT_CONVERSATION_SHARE,
   DEFAULT_RECALL_MAX_ASSISTANT_SHARE,
 } from "../../apps/worker/src/memory/recall.ts";
 import {
@@ -711,5 +714,156 @@ describe("chat recall query builder, dedupe, assistant cap, and exclusion filter
     assert.equal(detailed.response.results.length, 1);
     assert.equal(detailed.response.results[0].id, "fact-fallback");
     assert.ok(logs.some((line) => line.includes("falling back to lexical recall")));
+  });
+
+  it("attenuates recent-recall cooldown for direct high-relevance matches while keeping full cooldown for tangential matches", () => {
+    assert.equal(recentRecallPenalty(0.4), RECENT_RECALL_PENALTY);
+    assert.equal(recentRecallPenalty(0.55), RECENT_RECALL_PENALTY);
+    assert.ok(recentRecallPenalty(0.65) < RECENT_RECALL_PENALTY);
+    assert.ok(recentRecallPenalty(0.65) > 0.03);
+    assert.equal(recentRecallPenalty(0.8), 0.03);
+  });
+
+  it("backfills unused observation slots when no facts are present and caps article items separately from personal assistant memories", () => {
+    const mk = (id, subjectRole, claim, score, sourceType = "conversation") => ({
+      item: {
+        type: "observation",
+        id,
+        subject: subjectRole,
+        subjectRole,
+        sourceType,
+        kind: "fact",
+        claim,
+        topics: [],
+        observedAt: "2026-06-01T00:00:00.000Z",
+        textScore: score,
+        recencyBoost: 0,
+        evidenceBoost: 0,
+        score,
+      },
+      score,
+      chars: claim.length + 40,
+    });
+    const scored = [
+      mk("art1", "assistant", "Article reaction one about telescopes", 10, "article"),
+      mk("art2", "assistant", "Article reaction two about trains", 9.5, "article"),
+      mk("art3", "assistant", "Article reaction three about bakeries", 9.0, "article"),
+      mk("a1", "assistant", "Studied Spanish in high school", 8.5),
+      mk("a2", "assistant", "Loves rainy evenings and hot chocolate", 8.0),
+      mk("u1", "user", "Studied French in high school", 7.5),
+      mk("u2", "user", "Plays guitar on weekends", 7.0),
+      mk("u3", "user", "Prefers dark roast coffee", 6.5),
+      mk("u4", "user", "Enjoys sailing on Lake Erie", 6.0),
+    ];
+    const { results } = selectRecallResults(scored, {
+      limit: 8,
+      maxChars: 12_000,
+      maxAssistantShare: DEFAULT_RECALL_MAX_ASSISTANT_CONVERSATION_SHARE,
+      maxArticleShare: DEFAULT_RECALL_MAX_ARTICLE_SHARE,
+      deduplicateClaims: true,
+    });
+    assert.equal(results.length, 8, "observations backfill full limit when no facts exist");
+    assert.equal(
+      results.filter((item) => item.sourceType === "article").length,
+      2,
+      "article-sourced items stay capped at 2 of 8",
+    );
+    assert.equal(
+      results.filter((item) => item.subjectRole === "assistant").length,
+      4,
+      "assistant items allow up to 4 of 8 when personal memories exist",
+    );
+    assert.ok(results.some((item) => item.id === "a1"));
+    assert.ok(results.some((item) => item.id === "u4"));
+  });
+
+  it("scales un-embedded lexical candidates conservatively in hybrid mode and filters weak un-embedded hits", async () => {
+    const config = loadMemoryConfig({});
+    const referenceTime = new Date("2026-11-23T20:53:07.000Z");
+    const embeddedClaim = "I took Spanish in high school.";
+    const embeddedHash = embeddingContentHash(renderEmbeddingInput({ claim: embeddedClaim }));
+    const embeddingClient = {
+      busy: false,
+      async embed() {
+        return [[1, ...Array(EMBEDDING_DIMENSIONS - 1).fill(0)]];
+      },
+    };
+    const pool = {
+      async query(sql) {
+        const text = String(sql);
+        if (text.includes("FROM memory_semantic_embedding e")) return { rows: [] };
+        if (text.includes("FROM memory_canonical_observation o")) {
+          return {
+            rows: [
+              {
+                canonical_observation_id: "obs-embedded",
+                subject_id: "assistant",
+                subject_role: "assistant",
+                article_sourced: false,
+                kind: "fact",
+                claim: embeddedClaim,
+                condition: null,
+                consequence: null,
+                topics: [],
+                last_observed_at: new Date("2026-11-20T12:00:00.000Z"),
+                evidence_strength: "strong",
+                support_count: 2,
+                distinct_day_count: 2,
+                text_score: 0.2,
+                similarity: 0.82,
+                embedding_content_hash: embeddedHash,
+              },
+              {
+                canonical_observation_id: "obs-unembedded-strong",
+                subject_id: "assistant",
+                subject_role: "assistant",
+                article_sourced: false,
+                kind: "fact",
+                claim: "Unembedded strong lexical match on Spanish",
+                condition: null,
+                consequence: null,
+                topics: [],
+                last_observed_at: new Date("2026-11-20T12:00:00.000Z"),
+                evidence_strength: "strong",
+                support_count: 1,
+                distinct_day_count: 1,
+                text_score: 0.2,
+                similarity: null,
+                embedding_content_hash: null,
+              },
+              {
+                canonical_observation_id: "obs-unembedded-weak",
+                subject_id: "assistant",
+                subject_role: "assistant",
+                article_sourced: false,
+                kind: "fact",
+                claim: "Weak lexical noise",
+                condition: null,
+                consequence: null,
+                topics: [],
+                last_observed_at: new Date("2026-11-20T12:00:00.000Z"),
+                evidence_strength: "strong",
+                support_count: 1,
+                distinct_day_count: 1,
+                text_score: 0.01,
+                similarity: null,
+                embedding_content_hash: null,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      },
+    };
+    const detailed = await recallCanonicalDetailed(pool, config, {
+      query: "Spanish high school",
+      referenceTime,
+      embeddingClient,
+    });
+    assert.deepEqual(
+      detailed.response.results.map((item) => item.id),
+      ["obs-embedded", "obs-unembedded-strong"],
+      "embedded hybrid match outranks un-embedded lexical match and weak un-embedded noise is filtered",
+    );
   });
 });
