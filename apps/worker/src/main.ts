@@ -73,9 +73,11 @@ import {
 import { startMemoryRuntime, recordMemoryOperation, type SemanticShadowRequest } from "./memory/runtime.ts";
 import {
   buildRecallQuery,
-  DEFAULT_RECALL_MAX_ASSISTANT_SHARE,
+  DEFAULT_RECALL_MAX_ARTICLE_SHARE,
+  DEFAULT_RECALL_MAX_ASSISTANT_CONVERSATION_SHARE,
   recallCanonicalDetailed,
 } from "./memory/recall.ts";
+import { recallCoreMemories } from "./memory/core-memories.ts";
 import {
   buildCanonicalMemoryContextForPrompt,
   renderProfileSection,
@@ -400,7 +402,7 @@ async function main(): Promise<void> {
 
       // Per-turn memory context. Every section degrades independently: a
       // failed section logs a warning and the turn continues with the rest.
-      loadMemoryContext = async ({ turnId, turnAttempt, userText, history, referenceTime }) => {
+      loadMemoryContext = async ({ turnId, turnAttempt, userText, history, referenceTime, effectiveTierPosition }) => {
         const now = referenceTime;
         const profileSubjects = configuration.subjects.filter(
           (subject) => subject.profileEnabled,
@@ -428,33 +430,75 @@ async function main(): Promise<void> {
                   .filter((id): id is string => id !== null),
               ];
               const recallStartedAt = new Date();
+              // Reset turn cooldown at the start of a fresh thread (empty history)
+              // so prior threads or non-production resets never suppress recall.
+              if ((history?.length ?? 0) === 0) {
+                recentRecallHistory.length = 0;
+              }
               const recentlyRecalledIds = new Set(recentRecallHistory.flat());
-              const detailedRecall = await recallCanonicalDetailed(pool, memoryConfig, {
-                query: recallQuery,
-                referenceTime: now,
-                limit: memoryConfig.recallLimit,
-                maxChars: memoryConfig.recallMaxChars,
-                timezone: configuration.behavior.timezone,
-                excludeTurnIds,
-                minAgeMs: memoryConfig.recallMinAgeMs,
-                maxAssistantShare: DEFAULT_RECALL_MAX_ASSISTANT_SHARE,
-                deduplicateClaims: true,
-                ...(liveRecallEmbeddingClient !== undefined
-                  ? { embeddingClient: liveRecallEmbeddingClient }
-                  : {}),
-                ...(recentlyRecalledIds.size > 0 ? { recentlyRecalledIds } : {}),
-                log: (message) => console.log(message),
-              });
+              let sharedQueryVector: readonly number[] | undefined;
+              if (liveRecallEmbeddingClient !== undefined) {
+                try {
+                  const [vec] = await liveRecallEmbeddingClient.embed([recallQuery], "query");
+                  if (vec !== undefined) sharedQueryVector = vec;
+                } catch (error) {
+                  console.log(
+                    `[MEMORY] live semantic query embedding failed (${memoryErrorCategory(error)}); falling back to lexical recall`,
+                  );
+                }
+              }
+              const [detailedRecall, coreMemories] = await Promise.all([
+                recallCanonicalDetailed(pool, memoryConfig, {
+                  query: recallQuery,
+                  referenceTime: now,
+                  limit: memoryConfig.recallLimit,
+                  maxChars: memoryConfig.recallMaxChars,
+                  timezone: configuration.behavior.timezone,
+                  excludeTurnIds,
+                  minAgeMs: memoryConfig.recallMinAgeMs,
+                  maxAssistantShare: DEFAULT_RECALL_MAX_ASSISTANT_CONVERSATION_SHARE,
+                  maxArticleShare: DEFAULT_RECALL_MAX_ARTICLE_SHARE,
+                  deduplicateClaims: true,
+                  ...(sharedQueryVector !== undefined
+                    ? { queryVector: sharedQueryVector }
+                    : {}),
+                  ...(recentlyRecalledIds.size > 0 ? { recentlyRecalledIds } : {}),
+                  log: (message) => console.log(message),
+                }),
+                recallCoreMemories(pool, {
+                  query: recallQuery,
+                  maxTierPosition: effectiveTierPosition ?? 0,
+                  ...(sharedQueryVector !== undefined
+                    ? { queryVector: sharedQueryVector }
+                    : {}),
+                  ...(recentlyRecalledIds.size > 0 ? { recentlyRecalledIds } : {}),
+                  log: (message) => console.log(message),
+                }).catch((error) => {
+                  console.warn(
+                    `[MEMORY] core-memory recall failed (continuing without it): ${memoryErrorCategory(error)}`,
+                  );
+                  return [];
+                }),
+              ]);
               const recall = detailedRecall.response;
-              if (recall.results.length > 0) {
-                recentRecallHistory.push(recall.results.map((item) => item.id));
+              const recalledIds = [
+                ...recall.results.map((item) => item.id),
+                ...coreMemories.map((item) => `core:${item.id}`),
+              ];
+              if (recalledIds.length > 0) {
+                recentRecallHistory.push(recalledIds);
                 while (recentRecallHistory.length > RECENT_RECALL_WINDOW_TURNS) {
                   recentRecallHistory.shift();
                 }
               }
               memoryContext = buildCanonicalMemoryContextForPrompt({
                 items: recall.results,
+                coreMemories,
                 now,
+                subjectLabels: {
+                  user: configuration.userSubject.sourceLabel,
+                  assistant: configuration.assistantSubject.sourceLabel,
+                },
               });
               recallFactKeys = recall.results
                 .filter((item) => item.type === "fact")
@@ -469,6 +513,7 @@ async function main(): Promise<void> {
                     ? ` window=${recall.query.timeRange.description}`
                     : "") +
                   ` queryChars=${String(recallQuery.length)} results=${String(recall.results.length)}` +
+                  ` coreMemories=${String(coreMemories.length)}` +
                   ` facts=${String(recall.diagnostics.factCandidates)}` +
                   ` observations=${String(recall.diagnostics.observationCandidates)}` +
                   ` semantic=${String(recall.diagnostics.semanticUsed ?? false)}` +
@@ -904,16 +949,23 @@ async function main(): Promise<void> {
             // successive tier); a disabled relationship is the first
             // tier (500). Answer extraction stays conditional on the
             // store and its LLM caller being provisioned.
-            loadRelationshipContext: async (_turnId, referenceTime) => {
+            loadRelationshipContext: async (_turnId, referenceTime, userText) => {
               if (provisionedRelationshipStore === undefined) {
                 return { context: null, baseTierOrdinal: 0, baseTierKey: null };
               }
               const summary =
                 await provisionedRelationshipStore.getSummary(referenceTime);
               return {
-                context: renderRelationshipContext(summary),
+                context: renderRelationshipContext(
+                  summary,
+                  userText !== undefined ? { recentText: userText } : undefined,
+                ),
                 baseTierOrdinal: summary.baseTierOrdinal,
                 baseTierKey: summary.baseTier.key,
+                effectiveTierKey: summary.effectiveTier.key,
+                effectiveTierLabel: summary.effectiveTier.label,
+                effectiveTierPrompt: summary.effectiveTier.prompt,
+                effectiveTierPosition: summary.effectiveTier.position,
               };
             },
             ...(provisionedRelationshipStore !== undefined

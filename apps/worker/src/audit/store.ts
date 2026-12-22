@@ -6,6 +6,12 @@ import {
 
 import { IMAGE_MESSAGE_MARKER } from "../image/types.ts";
 import {
+  EMBEDDING_CODE_REVISION,
+  EMBEDDING_INPUT_VERSION,
+  EMBEDDING_MODEL,
+  EMBEDDING_MODEL_REVISION,
+} from "../memory/embeddings.ts";
+import {
   MEMORY_PROFILE_PROMPT_VERSION,
   TEMPORAL_SUMMARY_PROMPT_VERSION,
   promptContentHash,
@@ -782,6 +788,35 @@ async function loadMemoryInput(
       [similarityFloor],
     );
 
+    const coreTableResult = await client.query<{ exists: boolean }>(
+      `SELECT to_regclass('public.memory_core_memory') IS NOT NULL AS exists`,
+    );
+    let coreMemoriesTotal: number | undefined;
+    let coreMemoriesEmbedded: number | undefined;
+    if (coreTableResult.rows[0]?.exists === true) {
+      const coreCovResult = await client.query<{ total: number; embedded: number }>(
+        `SELECT count(*)::int AS total,
+                count(*) FILTER (
+                  WHERE embedding IS NOT NULL
+                    AND embedding_content_hash IS NOT NULL
+                    AND embedding_input_version = $1
+                    AND embedding_model = $2
+                    AND embedding_model_revision = $3
+                    AND embedding_code_revision = $4
+                )::int AS embedded
+         FROM memory_core_memory
+         WHERE enabled = true`,
+        [
+          EMBEDDING_INPUT_VERSION,
+          EMBEDDING_MODEL,
+          EMBEDDING_MODEL_REVISION,
+          EMBEDDING_CODE_REVISION,
+        ],
+      );
+      coreMemoriesTotal = coreCovResult.rows[0]?.total ?? 0;
+      coreMemoriesEmbedded = coreCovResult.rows[0]?.embedded ?? 0;
+    }
+
     const errorCategories: Record<string, number> = {};
     let errorRows = 0;
     for (const row of embErrorsResult.rows) {
@@ -794,6 +829,8 @@ async function loadMemoryInput(
       activeObservationsEmbedded: obsCovResult.rows[0]?.embedded ?? 0,
       factsInWindowTotal: factCovResult.rows[0]?.total ?? 0,
       factsInWindowEmbedded: factCovResult.rows[0]?.embedded ?? 0,
+      ...(coreMemoriesTotal !== undefined ? { coreMemoriesTotal } : {}),
+      ...(coreMemoriesEmbedded !== undefined ? { coreMemoriesEmbedded } : {}),
       errorRows,
       errorCategories,
     };
@@ -1055,12 +1092,14 @@ async function loadRelationshipInput(
     question_key: string;
     type_key: string;
     interpretation_guidance: string;
+    type_weight?: string | number;
     tier_id: string;
     tier_position: number;
     question_text: string;
     position: number;
   }>(
     `SELECT q.id, q.question_key, q.type_key, qt.interpretation_guidance,
+            qt.weight AS type_weight,
             q.tier_id, t.position AS tier_position, q.question_text, q.position
      FROM relationship_question q
      JOIN relationship_question_type qt ON qt.type_key = q.type_key
@@ -1090,10 +1129,12 @@ async function loadRelationshipInput(
     participant: string;
     current_answer: string;
     clarification_needed: boolean;
+    asked?: boolean;
+    authored?: boolean;
     updated_at: Date;
   }>(
     `SELECT a.question_id, q.question_key, q.question_text, a.participant,
-            a.current_answer, a.clarification_needed, a.updated_at
+            a.current_answer, a.clarification_needed, a.asked, a.authored, a.updated_at
      FROM relationship_answer a
      JOIN relationship_question q ON q.id = a.question_id
      WHERE q.enabled = true
@@ -1114,6 +1155,10 @@ async function loadRelationshipInput(
     key: row.question_key,
     typeKey: row.type_key,
     typeGuidance: row.interpretation_guidance,
+    typeWeight:
+      row.type_weight !== undefined && Number.isFinite(Number(row.type_weight))
+        ? Number(row.type_weight)
+        : 1,
     tierId: row.tier_id,
     tierPosition: Number(row.tier_position),
     text: row.question_text,
@@ -1157,6 +1202,8 @@ async function loadRelationshipInput(
     participant: row.participant as RelationshipParticipant,
     answer: row.current_answer,
     clarificationNeeded: row.clarification_needed,
+    ...(row.asked !== undefined ? { asked: row.asked } : {}),
+    ...(row.authored !== undefined ? { authored: row.authored } : {}),
     updatedAt: row.updated_at,
   }));
 

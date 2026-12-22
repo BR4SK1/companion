@@ -85,14 +85,16 @@ export function buildDynamicInitiativePrompt(input: {
 
   if (input.article !== null && input.questions.length > 0) {
     blocks.push(
-      `Ask one of these questions or bring up "${input.article.title}" naturally to keep the conversation going.`,
+      `If the user seems open to a fresh topic, you may naturally ask one of these questions or bring up "${input.article.title}" to keep the conversation going. If they seem tired, quiet, or ready to wind down, match their low-key mood instead of forcing a question. Never scold or pressure the user for giving a short reply.`,
     );
   } else if (input.article !== null) {
     blocks.push(
-      `Bring up "${input.article.title}" naturally if it fits to keep the conversation going.`,
+      `Bring up "${input.article.title}" naturally if it fits the mood and keeps the conversation going. Never scold or pressure the user for giving a short reply.`,
     );
   } else if (input.questions.length > 0) {
-    blocks.push("Ask one of these questions naturally to keep the conversation going.");
+    blocks.push(
+      "If the user seems open to a fresh topic, you may naturally ask one of these questions to keep the conversation going. If they seem tired, quiet, or ready to wind down, match their low-key mood instead of forcing a question. Never scold or pressure the user for giving a short reply.",
+    );
   }
 
   return blocks.length > 0 ? blocks.join("\n\n") : null;

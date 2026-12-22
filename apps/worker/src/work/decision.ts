@@ -35,6 +35,7 @@ export const DECISION_QUESTION_ID = "response_pattern";
  */
 const DECISION_INSTRUCTIONS =
   "Select the one response pattern that best fits the conversation state. " +
+  "When relationship_stage is present in the state, respect that familiarity level when choosing. " +
   "Each option below is described by its selection description.";
 
 export class UnusableDecisionError extends Error {

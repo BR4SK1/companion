@@ -499,6 +499,8 @@ export interface CanonicalRecallItem {
   readonly consequence?: string;
   readonly topics: readonly string[];
   readonly observedAt: string;
+  /** When true, omit relative age tags when rendering timeless authored memories. */
+  readonly undated?: boolean;
   readonly explicitness?: string;
   readonly evidenceStrength?: string;
   readonly supportCount?: number;
@@ -508,6 +510,17 @@ export interface CanonicalRecallItem {
   readonly recencyBoost: number;
   readonly evidenceBoost: number;
   readonly score: number;
+}
+
+export interface CoreMemoryRecallItem {
+  readonly id: string;
+  readonly subject: string;
+  readonly subjectRole: "user" | "assistant" | "relationship";
+  readonly claim: string;
+  readonly topics: readonly string[];
+  readonly minTierPosition: number;
+  readonly score: number;
+  readonly semanticSimilarity?: number;
 }
 
 export interface CanonicalRecallResponse {

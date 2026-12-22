@@ -178,9 +178,14 @@ export function renderAuditReport(report: AuditReport): string {
   if (memory.embeddings === null) {
     lines.push(`- Embeddings: table unavailable=${String(!memory.vectorTableAvailable)}`);
   } else {
+    const corePart =
+      memory.embeddings.coreMemoriesTotal !== undefined &&
+      memory.embeddings.coreMemoriesEmbedded !== undefined
+        ? `, core_memories=${memory.embeddings.coreMemoriesEmbedded}/${memory.embeddings.coreMemoriesTotal}`
+        : "";
     lines.push(
       `- Embeddings: active_obs=${memory.embeddings.activeObservationsEmbedded}/${memory.embeddings.activeObservationsTotal}, ` +
-        `facts_in_window=${memory.embeddings.factsInWindowEmbedded}/${memory.embeddings.factsInWindowTotal}, ` +
+        `facts_in_window=${memory.embeddings.factsInWindowEmbedded}/${memory.embeddings.factsInWindowTotal}${corePart}, ` +
         `error_rows=${memory.embeddings.errorRows} (${formatCountMap(memory.embeddings.errorCategories)})`,
     );
   }

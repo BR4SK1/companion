@@ -85,4 +85,29 @@ export const relationshipMigrations: readonly Migration[] = [
       reply_seq bigint NOT NULL
     )`,
   },
+  {
+    id: "0039_relationship_asked_and_weights",
+    sql: `
+      -- Question categories carry configurable familiarity weights so deeper
+      -- emotional/relationship questions can advance familiarity faster than
+      -- surface trivia.
+      ALTER TABLE relationship_question_type
+        ADD COLUMN weight numeric(5,2) NOT NULL DEFAULT 1.00 CHECK (weight > 0);
+
+      -- Track whether an answer slot has actually been discussed in
+      -- conversation separately from whether a canonical answer is pre-entered.
+      -- Owner-authored companion answers live here with authored=true and
+      -- asked=false until shared in chat, preventing live fact invention
+      -- without inflating familiarity.
+      ALTER TABLE relationship_answer
+        ADD COLUMN asked boolean NOT NULL DEFAULT false,
+        ADD COLUMN asked_at timestamptz,
+        ADD COLUMN authored boolean NOT NULL DEFAULT false;
+
+      -- Existing rows were learned from prior conversation turns.
+      UPDATE relationship_answer
+      SET asked = true,
+          asked_at = COALESCE(asked_at, updated_at);
+    `,
+  },
 ];

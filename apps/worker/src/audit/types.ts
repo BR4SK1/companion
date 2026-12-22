@@ -176,6 +176,8 @@ export interface AuditEmbeddingStats {
   readonly activeObservationsEmbedded: number;
   readonly factsInWindowTotal: number;
   readonly factsInWindowEmbedded: number;
+  readonly coreMemoriesTotal?: number;
+  readonly coreMemoriesEmbedded?: number;
   readonly errorRows: number;
   readonly errorCategories: Readonly<Record<string, number>>;
 }

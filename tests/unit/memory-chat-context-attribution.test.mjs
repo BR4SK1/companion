@@ -228,3 +228,50 @@ describe("recall rendering: mixed attribution", () => {
     assert.equal(text.split("Prefers tea").length - 1, 1);
   });
 });
+
+describe("recall rendering: explicit per-owner labeled sections", () => {
+  it("groups user and assistant memories into explicit owner sections and omits age on undated items", () => {
+    const text = buildCanonicalMemoryContextForPrompt({
+      now: NOW,
+      subjectLabels: { user: "Alex", assistant: "Sam" },
+      items: [
+        factItem({
+          id: "u-french",
+          subject: "alex",
+          subjectRole: "user",
+          sourceType: "conversation",
+          claim: "Took two years of French in high school.",
+        }),
+        observationItem({
+          id: "a-spanish",
+          subject: "sam",
+          subjectRole: "assistant",
+          sourceType: "conversation",
+          claim: "I took Spanish in high school.",
+        }),
+        observationItem({
+          id: "a-core",
+          subject: "sam",
+          subjectRole: "assistant",
+          sourceType: "conversation",
+          claim: "I loved rainy evenings growing up.",
+          undated: true,
+        }),
+        factItem({
+          id: "a-article",
+          subject: "sam",
+          subjectRole: "assistant",
+          sourceType: "article",
+          claim: "I liked this essay on analog synths.",
+        }),
+      ],
+    });
+    assert.match(text, /About Alex \(the user\):/);
+    assert.match(text, /About you \(Sam\):/);
+    assert.match(text, /never claim them as your own/);
+    assert.match(text, /never attribute them to Alex/);
+    assert.match(text, /\[from an article\]/);
+    assert.ok(text.includes("- (observation) I loved rainy evenings growing up."));
+    assert.ok(!text.includes("] I loved rainy evenings growing up."));
+  });
+});

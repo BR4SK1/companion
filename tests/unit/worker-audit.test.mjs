@@ -918,4 +918,45 @@ describe("audit flagged bundle, renderer, and read-only store", () => {
     assert.equal(report.memory.embeddings, null);
     assert.equal(report.relationship.provisioned, false);
   });
+
+  it("reports core memory embedding backlog and includes core coverage in rendered report", () => {
+    const memoryInput = makeBaseMemoryInput({
+      embeddings: {
+        activeObservationsTotal: 1,
+        activeObservationsEmbedded: 1,
+        factsInWindowTotal: 5,
+        factsInWindowEmbedded: 5,
+        coreMemoriesTotal: 100,
+        coreMemoriesEmbedded: 92,
+        errorRows: 0,
+        errorCategories: {},
+      },
+    });
+    const memoryAnalysis = analyzeMemoryHealth(memoryInput, {
+      duplicateSimilarityMin: 0.9,
+      now: FIXED_NOW,
+    });
+    const finding = memoryAnalysis.findings.find(
+      (f) => f.code === "memory_core_embedding_backlog",
+    );
+    assert.ok(finding !== undefined);
+    assert.match(finding.summary, /8\/100 enabled core memory/);
+    const rendered = renderAuditReport({
+      generatedAt: FIXED_NOW.toISOString(),
+      target: { database: "test_db", role: "test_role" },
+      window: {
+        since: "2026-06-08T18:30:00.000Z",
+        turnsRequested: 10,
+        turnsAnalyzed: 0,
+        duplicateSimilarityMin: 0.9,
+      },
+      overallStatus: "warn",
+      findings: memoryAnalysis.findings,
+      chat: analyzeChatTurns([], { expectProfiles: false }).section,
+      memory: memoryAnalysis.section,
+      images: analyzeImageJobs([], [], 0, FIXED_NOW).section,
+      relationship: analyzeRelationship(null, { now: FIXED_NOW, questionsLimit: 10 }),
+    });
+    assert.ok(rendered.includes("core_memories=92/100"));
+  });
 });

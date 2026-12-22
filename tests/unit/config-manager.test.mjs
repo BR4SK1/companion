@@ -31,6 +31,9 @@ function mockSnapshot() {
       { id: "user", role: "user", profile_enabled: true, source_label: "Mock user", profile_evidence_rule: "Mock evidence rule for user.", position: 0 },
       { id: "assistant", role: "assistant", profile_enabled: true, source_label: "Mock assistant", profile_evidence_rule: "Mock evidence rule for assistant.", position: 1 },
     ],
+    memory_core_memory: [
+      { id: "core-1", subject_id: "assistant", claim: "I grew up near the coast.", min_tier_position: 0, enabled: true, updated_at: "2026-11-01T00:00:00.000Z" },
+    ],
     memory_prompt: [
       { kind: "fact_extraction", version: "mock-v1", system_prompt: LONG_PROMPT },
     ],
@@ -70,7 +73,7 @@ function mockSnapshot() {
       { id: "44444444-4444-4444-8444-444444444444", tier_key: "mock-second", position: 100, minimum_familiarity: 0.5, label: "second", prompt: "Second tier mock prompt", behavioral_guidance: "Mock guidance" },
     ],
     relationship_question_type: [
-      { type_key: "mock-type", interpretation_guidance: "Mock interpretation guidance" },
+      { type_key: "mock-type", interpretation_guidance: "Mock interpretation guidance", weight: 1 },
     ],
     relationship_question: [
       { id: "55555555-5555-4555-8555-555555555555", question_key: "mock-q", type_key: "mock-type", tier_id: "33333333-3333-4333-8333-333333333333", question_text: "Mock question?", enabled: true, position: 0 },
@@ -267,6 +270,16 @@ describe("config manager mock verification", () => {
       ["empty identity prompt", [{ table: "chat_identity", key: { id: "identity" }, row: { content: "   " } }]],
       ["invalid timezone", [{ table: "companion_time_settings", key: { id: true }, row: { timezone: "Not/AZone" } }]],
       ["unordered engagement bands", [{ table: "engagement_bands", key: { id: true }, row: { lull_ms: 999000000 } }]],
+      [
+        "core memory referencing missing subject",
+        [
+          {
+            table: "memory_core_memory",
+            key: { id: "core-bad" },
+            row: { id: "core-bad", subject_id: "missing-subject", claim: "Some backstory", min_tier_position: 0, enabled: true },
+          },
+        ],
+      ],
       [
         "duplicate routine slot",
         [
