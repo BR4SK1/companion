@@ -422,15 +422,15 @@ export const DEFAULT_INITIATIVE_QUESTION_LIMIT = 4;
 export const DEFAULT_OLD_ANSWER_REVISIT_DAYS = 30;
 
 const QUESTION_STOP_WORDS = new Set([
-  "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "could",
-  "did", "do", "does", "for", "from", "had", "has", "have", "he", "her", "here",
-  "hers", "him", "his", "how", "i", "if", "in", "into", "is", "it", "its", "just",
-  "like", "me", "more", "most", "my", "no", "not", "now", "of", "on", "one", "or",
-  "our", "out", "really", "she", "so", "some", "still", "than", "that", "the",
-  "their", "them", "then", "there", "these", "they", "thing", "things", "this",
-  "those", "to", "too", "up", "us", "user", "users", "very", "was", "we", "were",
-  "what", "whats", "when", "where", "which", "who", "why", "will", "with", "would",
-  "yeah", "yes", "you", "your", "yours",
+  "a", "about", "an", "and", "are", "as", "ask", "at", "be", "been", "but", "by", "can", "could",
+  "did", "do", "does", "ever", "experience", "favorite", "for", "from", "had", "has", "have", "he",
+  "her", "here", "hers", "him", "his", "how", "i", "if", "in", "into", "is", "it", "its", "just",
+  "kind", "least", "like", "me", "more", "most", "my", "no", "not", "now", "of", "often", "on",
+  "one", "or", "our", "out", "people", "person", "prefer", "preferred", "really", "she", "so",
+  "some", "someone", "still", "than", "that", "the", "their", "them", "then", "there", "these",
+  "they", "thing", "things", "this", "those", "thoughts", "to", "too", "up", "us", "user", "users",
+  "usual", "usually", "very", "was", "we", "were", "what", "whats", "when", "where", "whether",
+  "which", "who", "why", "will", "with", "would", "yeah", "yes", "you", "your", "yours",
 ]);
 
 function tokenizeForMatching(text: string): Set<string> {

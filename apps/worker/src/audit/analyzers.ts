@@ -1329,8 +1329,10 @@ export function analyzeRelationship(
       ? null
       : Math.max(
           0,
-          Math.ceil(nextTierConfig.minimumFamiliarity * summary.eligibleSlots) -
-            summary.answeredSlots,
+          Math.ceil(
+            (nextTierConfig.minimumFamiliarity - summary.familiarity) *
+              summary.eligibleSlots,
+          ),
         );
 
   const userAnsweredIds = new Set(

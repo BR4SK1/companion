@@ -971,6 +971,27 @@ describe("weighted familiarity, asked flag, and pre-authored companion answers",
     assert.match(rendered, /Forest green\./);
   });
 
+  it("ignores generic framing words like favorite/ask so siblings + favorite relative do not pull unrelated favorite-* questions", () => {
+    const answers = [
+      { questionId: "q-actor", questionKey: "ask_about_a_favorite_actor", questionText: "Ask about a favorite actor.", participant: "assistant", answer: "Actor X.", clarificationNeeded: false, asked: false, authored: true, tierPosition: 0 },
+      { questionId: "q-album", questionKey: "ask_about_a_favorite_album", questionText: "Ask about a favorite album.", participant: "assistant", answer: "Album Y.", clarificationNeeded: false, asked: false, authored: true, tierPosition: 0 },
+      { questionId: "q-rel", questionKey: "ask_about_the_user_s_favorite_relative", questionText: "Ask about the user's favorite relative.", participant: "assistant", answer: "Aunt Heather.", clarificationNeeded: false, asked: false, authored: true, tierPosition: 0 },
+      { questionId: "q-sib", questionKey: "ask_whether_the_user_has_siblings", questionText: "Ask whether the user has siblings.", participant: "assistant", answer: "Only child.", clarificationNeeded: false, asked: false, authored: true, tierPosition: 0 },
+    ];
+    const summary = {
+      answers,
+      effectiveTier: tiers[0],
+    };
+    const matches = selectRelevantCompanionAnswers({
+      summary,
+      recentText: "do you have any siblings or a favorite relative?",
+    });
+    assert.deepEqual(
+      matches.map((m) => m.questionKey).sort(),
+      ["ask_about_the_user_s_favorite_relative", "ask_whether_the_user_has_siblings"],
+    );
+  });
+
   it("passes unasked pre-authored assistant answers as knownAssistantAnswer and preserves authored values on upsert", async () => {
     let sentPrompt;
     const pool = {
