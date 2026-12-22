@@ -717,11 +717,11 @@ describe("chat recall query builder, dedupe, assistant cap, and exclusion filter
   });
 
   it("attenuates recent-recall cooldown for direct high-relevance matches while keeping full cooldown for tangential matches", () => {
-    assert.equal(recentRecallPenalty(0.4), RECENT_RECALL_PENALTY);
-    assert.equal(recentRecallPenalty(0.55), RECENT_RECALL_PENALTY);
-    assert.ok(recentRecallPenalty(0.65) < RECENT_RECALL_PENALTY);
-    assert.ok(recentRecallPenalty(0.65) > 0.03);
-    assert.equal(recentRecallPenalty(0.8), 0.03);
+    assert.equal(recentRecallPenalty(0.35), RECENT_RECALL_PENALTY);
+    assert.equal(recentRecallPenalty(0.45), RECENT_RECALL_PENALTY);
+    assert.ok(recentRecallPenalty(0.55) < RECENT_RECALL_PENALTY);
+    assert.ok(recentRecallPenalty(0.55) > 0.02);
+    assert.equal(recentRecallPenalty(0.70), 0.02);
   });
 
   it("backfills unused observation slots when no facts are present and caps article items separately from personal assistant memories", () => {
@@ -862,8 +862,8 @@ describe("chat recall query builder, dedupe, assistant cap, and exclusion filter
     });
     assert.deepEqual(
       detailed.response.results.map((item) => item.id),
-      ["obs-embedded", "obs-unembedded-strong"],
-      "embedded hybrid match outranks un-embedded lexical match and weak un-embedded noise is filtered",
+      ["obs-embedded", "obs-unembedded-strong", "obs-unembedded-weak"],
+      "embedded hybrid match outranks un-embedded lexical matches without dropping un-embedded FTS hits",
     );
   });
 });

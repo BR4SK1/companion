@@ -66,13 +66,13 @@ const MIN_SEMANTIC_SIMILARITY = 0.58;
 const MIN_LEXICAL_OVERRIDE = 0.35;
 const SEMANTIC_WEIGHT = 0.65;
 const LEXICAL_WEIGHT = 0.35;
-const UNEMBEDDED_LEXICAL_SCALE = 0.65;
+const UNEMBEDDED_LEXICAL_SCALE = 0.75;
 const LEXICAL_SATURATION_K = 0.05;
 /** Soft penalty for memories surfaced in the immediately preceding chat turns. */
-export const RECENT_RECALL_PENALTY = 0.25;
-const RECENT_RECALL_HIGH_RELEVANCE_FLOOR = 0.55;
-const RECENT_RECALL_DIRECT_MATCH_CEILING = 0.75;
-const RECENT_RECALL_MIN_PENALTY = 0.03;
+export const RECENT_RECALL_PENALTY = 0.10;
+const RECENT_RECALL_HIGH_RELEVANCE_FLOOR = 0.45;
+const RECENT_RECALL_DIRECT_MATCH_CEILING = 0.65;
+const RECENT_RECALL_MIN_PENALTY = 0.02;
 
 /**
  * Relevance-attenuated recent-recall cooldown: background/tangential items get
@@ -1000,10 +1000,10 @@ export async function recallCanonicalDetailed(
         }
         return SEMANTIC_WEIGHT * normalizedSemanticScore(similarity) + LEXICAL_WEIGHT * lexRel;
       }
-      // Un-embedded items in hybrid mode: require a strong lexical match and
-      // scale conservatively so they stay comparable to hybrid scores instead
-      // of unfairly outranking embedded semantic matches.
-      if (lexRel < MIN_LEXICAL_OVERRIDE) {
+      // Un-embedded items in hybrid mode (e.g. newly promoted or not yet
+      // backfilled): we have no negative semantic signal, so keep positive
+      // FTS hits scaled conservatively below strong hybrid matches.
+      if (lexRel <= 0) {
         return null;
       }
       return lexRel * UNEMBEDDED_LEXICAL_SCALE;
