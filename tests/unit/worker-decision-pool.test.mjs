@@ -7,11 +7,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
+import { DecisionsContractError } from "../../libraries/openrouter/src/decisions.ts";
 import { OpenRouterTransportError } from "../../libraries/openrouter/src/transport.ts";
 import { loadWorkerConfig, WorkerConfigError } from "../../apps/worker/src/config.ts";
 import {
   createDecisionModelPool,
   decisionErrorCategory,
+  isFailoverDecisionError,
   isRetryableDecisionTransportError,
 } from "../../apps/worker/src/work/decision-pool.ts";
 import { processTurnWork } from "../../apps/worker/src/work/processor.ts";
@@ -200,6 +202,10 @@ describe("decision model pool helpers", () => {
       ),
       "http_429",
     );
+    const contractError = new DecisionsContractError("answers.response_pattern", "missing answer");
+    assert.equal(isRetryableDecisionTransportError(contractError), false);
+    assert.equal(isFailoverDecisionError(contractError), true);
+    assert.equal(decisionErrorCategory(contractError), "invalid_response");
   });
 });
 
@@ -430,6 +436,119 @@ describe("processTurnWork decision pool routing and failover", () => {
     assert.deepEqual(attempts, ["typesafe/jev-1.14"]);
   });
 
+  it("fails over immediately when one model returns a malformed or refused decision payload", async () => {
+    const sleeps = [];
+    const logs = [];
+    const attempts = [];
+    const recordedOutcomes = [];
+    const pool = createDecisionModelPool(
+      ["openai/gpt-6-luna-decisions", "typesafe/jev-1.16"],
+      {
+        retryPasses: 1,
+        retryBackoffMs: 1500,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      },
+    );
+
+    const outcome = await processTurnWork(sampleWork("turn-contract-failover"), {
+      decisionModel: "openai/gpt-6-luna-decisions",
+      decisionModelPool: pool,
+      chatModel: "chat-model",
+      log: (msg) => logs.push(msg),
+      recordDecisionOutcome: async (payload) => {
+        recordedOutcomes.push(payload);
+      },
+      callDecisions: async (req) => {
+        attempts.push(req.model);
+        if (req.model === "openai/gpt-6-luna-decisions") {
+          return {
+            id: "dec-refused",
+            model: req.model,
+            answers: {},
+            usage: { input_tokens: 10, output_tokens: 0 },
+          };
+        }
+        return decisionResponse(req.model);
+      },
+      callChat: async () => chatResponse("Recovered from refusal"),
+      loadPatterns: async () => PATTERNS,
+      loadIdentity: async () => IDENTITY,
+      loadContext: async () => [],
+      loadPreviousPublishedAssistantReply: async () => null,
+    });
+
+    assert.equal(outcome.reply, "Recovered from refusal");
+    assert.deepEqual(sleeps, []);
+    assert.deepEqual(attempts, [
+      "openai/gpt-6-luna-decisions",
+      "typesafe/jev-1.16",
+    ]);
+    assert.equal(recordedOutcomes.length, 1);
+    assert.equal(recordedOutcomes[0].outcome.kind, "responded");
+    assert.equal(recordedOutcomes[0].trace.request.model, "typesafe/jev-1.16");
+    assert.ok(
+      logs.some(
+        (line) =>
+          line.includes("[DECISION]") &&
+          line.includes("openai/gpt-6-luna-decisions") &&
+          line.includes("typesafe/jev-1.16") &&
+          line.includes("invalid_response"),
+      ),
+    );
+  });
+
+  it("records invalid and skips backoff when every model returns a contract error", async () => {
+    const sleeps = [];
+    const attempts = [];
+    const recordedOutcomes = [];
+    const pool = createDecisionModelPool(
+      ["model-a", "model-b"],
+      {
+        retryPasses: 1,
+        retryBackoffMs: 1500,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      },
+    );
+
+    await assert.rejects(
+      () =>
+        processTurnWork(sampleWork("turn-all-invalid"), {
+          decisionModel: "model-a",
+          decisionModelPool: pool,
+          chatModel: "chat-model",
+          log: () => {},
+          recordDecisionOutcome: async (payload) => {
+            recordedOutcomes.push(payload);
+          },
+          callDecisions: async (req) => {
+            attempts.push(req.model);
+            return {
+              id: `dec-${req.model}`,
+              model: req.model,
+              answers: {},
+              usage: { input_tokens: 10, output_tokens: 0 },
+            };
+          },
+          callChat: async () => chatResponse(),
+          loadPatterns: async () => PATTERNS,
+          loadIdentity: async () => IDENTITY,
+          loadContext: async () => [],
+          loadPreviousPublishedAssistantReply: async () => null,
+        }),
+      DecisionsContractError,
+    );
+
+    assert.deepEqual(sleeps, []);
+    assert.deepEqual(attempts, ["model-a", "model-b"]);
+    assert.equal(recordedOutcomes.length, 1);
+    assert.equal(recordedOutcomes[0].outcome.kind, "invalid");
+    assert.equal(recordedOutcomes[0].trace.request.model, "model-b");
+  });
+
   it("propagates TraceWriteFencedError from recordDecisionRequest without failing over", async () => {
     const attempts = [];
     const pool = createDecisionModelPool(
@@ -549,5 +668,93 @@ describe("runPromptModules decision pool failover", () => {
     assert.equal(recordedDecisions[0].state, "responded");
     assert.equal(recordedDecisions[0].decisionModel, "cloudflare/clef-flash");
     assert.equal(recordedDecisions[0].responseModel, "cloudflare/clef-flash");
+  });
+
+  it("fails over model-gated prompt module decisions on invalid provider response payloads", async () => {
+    const pool = createDecisionModelPool(
+      ["openai/gpt-6-luna-decisions", "typesafe/jev-1.16"],
+      { sleep: async () => {} },
+    );
+    const calledModels = [];
+    const recordedDecisions = [];
+
+    const outputs = await runPromptModules({
+      turnId: "turn-pm-contract",
+      leaseOwner: "worker:1",
+      decisionModel: "openai/gpt-6-luna-decisions",
+      decisionModelPool: pool,
+      state: { conversation: [{ role: "user", content: "hello" }] },
+      modules: [
+        {
+          id: "mod-1",
+          key: "test_mod",
+          decisionDescription: "Use when greeted",
+          definitionHash: "hash-1",
+          executionMode: "function",
+          functionDefinition: "() => 'extra'",
+          httpConfig: null,
+          fallbackContent: null,
+          timeoutMs: 1000,
+          position: 1,
+          activationMode: "model_gated",
+          outputKind: "context",
+        },
+      ],
+      context: {
+        credentials: {},
+        conversation: [{ role: "user", content: "hello" }],
+        priorConversation: [],
+        userMessages: ["hello"],
+        previousAssistantResponse: null,
+        localDateTime: null,
+        engagementState: null,
+        publishedRoutineMessageKey: null,
+        patternId: "concise",
+      },
+      callDecisions: async (req) => {
+        calledModels.push(req.model);
+        if (req.model === "openai/gpt-6-luna-decisions") {
+          return {
+            id: "dec-pm-bad",
+            model: req.model,
+            answers: {},
+            usage: { input_tokens: 10, output_tokens: 0 },
+          };
+        }
+        return {
+          id: "dec-pm-ok",
+          model: req.model,
+          provider: "DeepInfra",
+          answers: {
+            [promptModuleQuestionId("mod-1")]: {
+              type: "choice",
+              choice: PROMPT_MODULE_INCLUDE,
+              confidence: 0.9,
+              probabilities: { [PROMPT_MODULE_INCLUDE]: 0.9 },
+            },
+          },
+          usage: { input_tokens: 10, output_tokens: 0 },
+        };
+      },
+      execute: async () => ({
+        kind: "succeeded",
+        content: "module output",
+        durationMs: 5,
+      }),
+      recordDefinitions: async () => {},
+      recordDecision: async (input) => {
+        recordedDecisions.push(input.result);
+      },
+      recordExecution: async () => {},
+      log: () => {},
+    });
+
+    assert.deepEqual(calledModels, [
+      "openai/gpt-6-luna-decisions",
+      "typesafe/jev-1.16",
+    ]);
+    assert.equal(outputs.length, 1);
+    assert.equal(recordedDecisions[0].state, "responded");
+    assert.equal(recordedDecisions[0].decisionModel, "typesafe/jev-1.16");
   });
 });

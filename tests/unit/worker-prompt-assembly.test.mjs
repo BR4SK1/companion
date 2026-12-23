@@ -238,7 +238,9 @@ describe("prompt assembly: optional memory chunks", () => {
         chatModel: "chat-model",
         callDecisions: async () => decisionResponse("concise"),
         callChat: async () =>
-          chatResponse("Here is my actual reply!\n\n*sends a picture*\n\n*takes a picture*"),
+          chatResponse(
+            "Here is my actual reply!\n\n*sends a picture*\n\n*takes a picture*\n\n[photo: standing by the window looking back]\n\n[Selfie: smiling](selfie.jpg)\n\n[Photo of me on the bed]\n\n[photo attached]\n\n[sends a selfie]\n\n[photo]\n\nCheck [photo](https://example.com) [laughs]",
+          ),
         loadIdentity: async () => ({ content: "IDENTITY", revision: 1 }),
         loadPatterns: async () => [],
         loadContext: async () => [],
@@ -247,8 +249,14 @@ describe("prompt assembly: optional memory chunks", () => {
         },
       },
     );
-    assert.equal(outcome.reply, "Here is my actual reply!");
-    assert.equal(outcomeTrace.outcome.replyContent, "Here is my actual reply!");
+    assert.equal(
+      outcome.reply,
+      "Here is my actual reply!\n\nCheck [photo](https://example.com) [laughs]",
+    );
+    assert.equal(
+      outcomeTrace.outcome.replyContent,
+      "Here is my actual reply!\n\nCheck [photo](https://example.com) [laughs]",
+    );
   });
 });
 

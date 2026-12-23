@@ -18,6 +18,7 @@ import {
   fallbackSceneDescription,
   renderRecentImagesContext,
 } from "../../apps/worker/src/image/context.ts";
+import { startImageRuntime } from "../../apps/worker/src/image/runtime.ts";
 import { imageMigrations } from "../../apps/worker/src/image/migrations.ts";
 
 function webpVp8x(width, height) {
@@ -188,7 +189,7 @@ describe("image service clients", () => {
           snapshot: {
             schedule: { date: "2026-11-17", block: "daytime", location: "living room", surface: "couch", activity: "relaxing", balconyDay: false },
             clothing: { occasion: "daytime", items: [{ itemId: "i1", slot: "top", tags: "grey hoodie", state: "on" }], plannedOccasion: "daytime" },
-            roleplay: { inScene: true, chapter: "teasing", activity: "kissing" },
+            roleplay: { inScene: true, chapter: "teasing", activity: "kissing", posture: "kneeling" },
           },
           sections: { schedule: "included", clothing: "included", roleplay: "included" },
         }),
@@ -208,6 +209,36 @@ describe("image service clients", () => {
     assert.equal(snapshot.schedule.location, "living room");
     assert.equal(snapshot.clothing.items[0].tags, "grey hoodie");
     assert.equal(snapshot.roleplay.inScene, true);
+    assert.equal(snapshot.roleplay.posture, "kneeling");
+  });
+
+  it("forwards reconciled roleplay.posture to image-service render requests", async () => {
+    const webp = webpVp8x(768, 1344);
+    let renderBody;
+    await clients(async (url, init) => {
+      if (url.endsWith("/v1/render")) {
+        renderBody = JSON.parse(init.body);
+        return Response.json({
+          success: true,
+          promptId: "rp-posture-1",
+          plan: { poseCategory: "kneeling" },
+          images: [{ filename: "rp.webp", mimeType: "image/webp", dataBase64: webp.toString("base64") }],
+        });
+      }
+      throw new Error(`unexpected url ${url}`);
+    }).render({
+      turnId: "turn-rp",
+      userText: "stay right there",
+      companionResponse: "*smiles softly*",
+      localDateTime: "2026-11-17T21:00:00-05:00",
+      snapshot: {
+        schedule: { date: "2026-11-17", block: "evening", location: "bedroom", surface: "bed", activity: "relaxing", balconyDay: false },
+        clothing: null,
+        roleplay: { inScene: true, chapter: "escalation", activity: "straddling", posture: "kneeling" },
+      },
+      priorPose: { poseCategory: "kneeling" },
+    });
+    assert.equal(renderBody.roleplay.posture, "kneeling");
   });
 
   it("parses a render with a real WebP and plan summary", async () => {
@@ -377,6 +408,7 @@ describe("recent image prompt context", () => {
 
     assert.ok(rendered !== null);
     assert.match(rendered, /Authoritative record of photos already sent/);
+    assert.match(rendered, /bracketed photo descriptions like \[photo: \.\.\.\]/);
     assert.match(
       rendered,
       /- Earlier photo \(sent 12 minutes ago\): You were sitting back on the couch/,
@@ -475,5 +507,195 @@ describe("recent image prompt context", () => {
       }),
       null,
     );
+  });
+});
+
+describe("image runtime post-turn reconciliation", () => {
+  function sampleJob(overrides = {}) {
+    return {
+      id: "job-1",
+      turnId: "turn-1",
+      status: "running",
+      attempts: 1,
+      photoAccess: null,
+      patternId: "everyday",
+      userText: "I'm going to pull off my hoodie.",
+      companionResponse: "*slides my hoodie off and tosses it on the chair*",
+      localDateTime: "2026-11-24T20:00:00-05:00",
+      promptId: null,
+      plan: {
+        location: null,
+        timePeriod: null,
+        poseCategory: null,
+        poseVariantId: null,
+        expression: null,
+        handGesture: null,
+        cameraAngle: null,
+        intimacy: null,
+        clothingSummary: null,
+      },
+      sceneDescription: null,
+      errorCategory: null,
+      messageId: null,
+      createdAt: "2026-11-24T20:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  function sampleSnapshot(roleplay) {
+    return {
+      schedule: {
+        date: "2026-11-24",
+        block: "evening",
+        location: "bedroom",
+        surface: "bed",
+        activity: "relaxing",
+        balconyDay: false,
+      },
+      clothing: {
+        occasion: "daytime",
+        items: [{ slot: "top", tags: "grey hoodie", state: "off" }],
+      },
+      roleplay,
+    };
+  }
+
+  it("reconciles clothing and roleplay on non-photo turns before marking them skipped", async () => {
+    const events = [];
+    let pending = sampleJob();
+    let resolveDone;
+    const done = new Promise((resolve) => {
+      resolveDone = resolve;
+    });
+    const runtime = startImageRuntime({
+      store: {
+        resetStaleRunning: async () => 0,
+        nextRendered: async () => null,
+        claimNextDue: async () => {
+          const job = pending;
+          pending = null;
+          return job;
+        },
+        markSkipped: async (jobId, reason) => {
+          events.push({ kind: "skipped", jobId, reason });
+          resolveDone();
+        },
+        saveRendered: async () => {
+          events.push({ kind: "rendered" });
+          resolveDone();
+        },
+        failJob: async ({ category }) => {
+          events.push({ kind: "failed", category });
+          resolveDone();
+        },
+        releaseRendered: async () => {},
+        loadPriorPose: async () => null,
+      },
+      clients: {
+        reconcile: async (req) => {
+          events.push({ kind: "reconcile", turnId: req.turnId });
+          return sampleSnapshot({ inScene: false, chapter: null, activity: null, posture: null });
+        },
+        render: async () => {
+          events.push({ kind: "render" });
+          throw new Error("should not render non-photo turn");
+        },
+        renderOfflineShot: async () => {
+          throw new Error("unused");
+        },
+      },
+      patternIds: ["cozy_roleplay"],
+      maxAttempts: 3,
+      pollMs: 60_000,
+      publishImageMessage: async () => true,
+    });
+    await done;
+    await runtime.close();
+    assert.deepEqual(events, [
+      { kind: "reconcile", turnId: "turn-1" },
+      { kind: "skipped", jobId: "job-1", reason: "not_photo_worthy" },
+    ]);
+  });
+
+  it("renders when reconciliation reports an active roleplay scene even on a non-photo pattern", async () => {
+    const events = [];
+    let pending = sampleJob({
+      patternId: "everyday",
+      userText: "keep going",
+      companionResponse: "*stays kneeling on the bed*",
+    });
+    let resolveDone;
+    const done = new Promise((resolve) => {
+      resolveDone = resolve;
+    });
+    const runtime = startImageRuntime({
+      store: {
+        resetStaleRunning: async () => 0,
+        nextRendered: async () => null,
+        claimNextDue: async () => {
+          const job = pending;
+          pending = null;
+          return job;
+        },
+        markSkipped: async (jobId, reason) => {
+          events.push({ kind: "skipped", jobId, reason });
+          resolveDone();
+        },
+        saveRendered: async (jobId, rendered) => {
+          events.push({ kind: "saved", jobId, promptId: rendered.promptId });
+          resolveDone();
+        },
+        failJob: async ({ category }) => {
+          events.push({ kind: "failed", category });
+          resolveDone();
+        },
+        releaseRendered: async () => {},
+        loadPriorPose: async () => ({ poseCategory: "kneeling" }),
+      },
+      clients: {
+        reconcile: async (req) => {
+          events.push({ kind: "reconcile", turnId: req.turnId });
+          return sampleSnapshot({
+            inScene: true,
+            chapter: "escalation",
+            activity: "straddling",
+            posture: "kneeling",
+          });
+        },
+        render: async (req) => {
+          events.push({ kind: "render", posture: req.snapshot.roleplay?.posture ?? null });
+          return {
+            promptId: "prompt-rp-1",
+            plan: {
+              location: "bedroom",
+              timePeriod: "evening",
+              poseCategory: "kneeling",
+              poseVariantId: "bed_kneeling_1",
+              expression: "sultry",
+              handGesture: "none",
+              cameraAngle: "front",
+              intimacy: "explicit",
+              clothingSummary: "grey hoodie (off)",
+            },
+            sceneDescription: "You were kneeling on the bed.",
+            images: [{ filename: "rp.webp", mimeType: "image/webp", width: 768, height: 1344, data: webpVp8x(768, 1344) }],
+          };
+        },
+        renderOfflineShot: async () => {
+          throw new Error("unused");
+        },
+      },
+      patternIds: ["cozy_roleplay"],
+      maxAttempts: 3,
+      pollMs: 60_000,
+      publishImageMessage: async () => true,
+    });
+    await done;
+    await runtime.close();
+    assert.deepEqual(events, [
+      { kind: "reconcile", turnId: "turn-1" },
+      { kind: "render", posture: "kneeling" },
+      { kind: "saved", jobId: "job-1", promptId: "prompt-rp-1" },
+    ]);
   });
 });

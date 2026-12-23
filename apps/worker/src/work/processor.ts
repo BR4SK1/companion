@@ -127,6 +127,7 @@ import { PromptModuleTraceWriteError } from "../prompt-modules/types.ts";
 import type { EngagementState } from "../engagement/types.ts";
 import { TraceWriteFencedError } from "../conversation/store.ts";
 import {
+  DecisionsContractError,
   parseDecisionsExchange,
   parseDecisionsRequest,
 } from "@companion/openrouter";
@@ -693,12 +694,68 @@ export async function processTurnWork(
           }
         }
       },
-      call: ({ validated }) => deps.callDecisions(validated),
+      call: async ({ baseRequest, validated }) => {
+        const rawResponse: unknown = await deps.callDecisions(validated);
+        try {
+          return {
+            response: parseDecisionsExchange(validated, rawResponse),
+            invalidArticle: false,
+            articleError: null as unknown,
+          };
+        } catch (error) {
+          // Independently validate the required pattern if the optional article
+          // answer is unusable. Preserve the shared exchange contract and actual
+          // usage, model and returned pattern in the trace.
+          if (
+            articleShareAsked &&
+            patterns.length > 0 &&
+            typeof rawResponse === "object" &&
+            rawResponse !== null &&
+            "answers" in rawResponse &&
+            typeof rawResponse.answers === "object" &&
+            rawResponse.answers !== null
+          ) {
+            const { [ARTICLE_SHARE_QUESTION_ID]: _article, ...answers } =
+              rawResponse.answers as Record<string, unknown>;
+            try {
+              const required = parseDecisionsExchange(baseRequest, {
+                ...rawResponse,
+                answers,
+              });
+              return {
+                response: required,
+                invalidArticle: true,
+                articleError: error,
+              };
+            } catch {
+              /* The required exchange is also invalid; fail over to another model if available. */
+            }
+          }
+          throw error;
+        }
+      },
     });
 
-    const { baseRequest, validated } = decisionCall.request;
+    const { validated } = decisionCall.request;
     if (!decisionCall.ok) {
       const error = decisionCall.error;
+      if (error instanceof DecisionsContractError) {
+        for (const questionId of Object.keys(validated.questions)) {
+          await deps.recordDecisionOutcome?.({
+            trace: { questionId, request: validated },
+            outcome: { kind: "invalid", message: errorMessage(error) },
+          });
+        }
+        if (articleShareAsked) {
+          articleCandidates = [];
+          await deps.recordDecisionSelection?.({
+            questionId: ARTICLE_SHARE_QUESTION_ID,
+            selection: { kind: "rejected", reason: errorMessage(error) },
+          });
+        }
+        if (patterns.length === 0) break decisions;
+        throw error;
+      }
       // Transport failure: record the actual error (best-effort — a trace
       // write failure must never mask the original error) and rethrow so the
       // engine records a failed turn.
@@ -724,45 +781,18 @@ export async function processTurnWork(
       }
       throw error;
     }
-    const rawResponse: unknown = decisionCall.response;
 
-    let response: DecisionsResponse;
-    let invalidArticle = false;
-    try {
-      response = parseDecisionsExchange(validated, rawResponse);
-    } catch (error) {
-      // Independently validate the required pattern if the optional article
-      // answer is unusable. Preserve the shared exchange contract and actual
-      // usage, model and returned pattern in the trace.
-      let required: DecisionsResponse | undefined;
-      if (articleShareAsked && patterns.length && typeof rawResponse === "object" && rawResponse !== null &&
-          "answers" in rawResponse && typeof rawResponse.answers === "object" && rawResponse.answers !== null) {
-        const { [ARTICLE_SHARE_QUESTION_ID]: _article, ...answers } =
-          rawResponse.answers as Record<string, unknown>;
-        try {
-          required = parseDecisionsExchange(baseRequest, { ...rawResponse, answers });
-        } catch { /* The required exchange is also invalid. */ }
-      }
-      for (const questionId of Object.keys(validated.questions)) {
-        if (required && questionId !== ARTICLE_SHARE_QUESTION_ID) continue;
-        await deps.recordDecisionOutcome?.({
-          trace: { questionId, request: validated },
-          outcome: { kind: "invalid", message: errorMessage(error) },
-        });
-      }
-      if (articleShareAsked) {
-        invalidArticle = true;
-        articleCandidates = [];
-        await deps.recordDecisionSelection?.({
-          questionId: ARTICLE_SHARE_QUESTION_ID,
-          selection: { kind: "rejected", reason: errorMessage(error) },
-        });
-      }
-      if (!required) {
-        if (patterns.length) throw error;
-        break decisions;
-      }
-      response = required;
+    const { response, invalidArticle, articleError } = decisionCall.response;
+    if (invalidArticle) {
+      await deps.recordDecisionOutcome?.({
+        trace: { questionId: ARTICLE_SHARE_QUESTION_ID, request: validated },
+        outcome: { kind: "invalid", message: errorMessage(articleError) },
+      });
+      articleCandidates = [];
+      await deps.recordDecisionSelection?.({
+        questionId: ARTICLE_SHARE_QUESTION_ID,
+        selection: { kind: "rejected", reason: errorMessage(articleError) },
+      });
     }
 
     // Decision outcome boundary: the full validated exchange, persisted
