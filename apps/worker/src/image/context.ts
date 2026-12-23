@@ -125,7 +125,7 @@ export function renderRecentImagesContext(input: {
     }
   }
   return [
-    "Authoritative record of photos already sent to the user in this conversation (photos are delivered separately by the system; never write photo-sending tags like *sends a picture* yourself):",
+    "Authoritative record of photos already sent to the user in this conversation (photos are delivered separately by the system; never write photo-sending tags like *sends a picture* or bracketed photo descriptions like [photo: ...] yourself):",
     ...lines,
   ].join("\n");
 }

@@ -10,18 +10,20 @@
  * - Each decision call gets a round-robin starting position across the
  *   configured model pool so traffic is distributed evenly.
  * - On retryable transport failures (HTTP 429, 408, 5xx, timeout, network,
- *   invalid_json), the call immediately fails over to the next configured
- *   model without sleeping.
- * - If every model in the pool fails with a retryable error on the initial
- *   pass, one short backoff pass retries the pool before surfacing the
- *   failure.
- * - Non-retryable transport errors (4xx other than 408/429) and non-transport
- *   errors (including lease-fencing or request-validation errors) fail fast
- *   without failing over or sleeping.
+ *   invalid_json) or malformed/refused provider responses
+ *   (`DecisionsContractError` thrown by `call`), the call immediately fails
+ *   over to the next configured model without sleeping.
+ * - If every model in the pool fails on the initial pass and at least one
+ *   failure was a retryable transport error, one short backoff pass retries
+ *   the pool before surfacing the failure.
+ * - Non-retryable transport errors (4xx other than 408/429) and errors thrown
+ *   by `buildRequest` or `beforeCall` (including request-validation or
+ *   lease-fencing errors) fail fast without failing over or sleeping.
  * - Failover logs emit only sanitized categories (`http_429`, `timeout`,
- *   etc.), never raw response bodies or credentials.
+ *   `invalid_response`, etc.), never raw response bodies or credentials.
  */
 
+import { DecisionsContractError } from "@companion/openrouter";
 import { OpenRouterTransportError } from "@companion/openrouter/transport";
 
 export const DEFAULT_DECISION_RETRY_PASSES = 1;
@@ -72,6 +74,13 @@ export function isRetryableDecisionTransportError(error: unknown): boolean {
   return false;
 }
 
+export function isFailoverDecisionError(error: unknown): boolean {
+  return (
+    isRetryableDecisionTransportError(error) ||
+    error instanceof DecisionsContractError
+  );
+}
+
 /** Sanitized error category for operational logs (never raw provider bodies). */
 export function decisionErrorCategory(error: unknown): string {
   if (error instanceof OpenRouterTransportError) {
@@ -79,6 +88,9 @@ export function decisionErrorCategory(error: unknown): string {
       return `http_${String(error.status)}`;
     }
     return error.kind;
+  }
+  if (error instanceof DecisionsContractError) {
+    return "invalid_response";
   }
   return "error";
 }
@@ -163,6 +175,7 @@ export async function runWithDecisionModelPool<TRequest, TResponse>(
       }
     }
 
+    let sawRetryableTransport = false;
     for (let index = 0; index < order.length; index += 1) {
       const model = order[index]!;
       const request = params.buildRequest(model);
@@ -173,10 +186,14 @@ export async function runWithDecisionModelPool<TRequest, TResponse>(
         const response = await params.call(request, model);
         return { ok: true, model, request, response };
       } catch (error) {
-        const retryable = isRetryableDecisionTransportError(error);
+        const retryableTransport = isRetryableDecisionTransportError(error);
+        const canFailover = isFailoverDecisionError(error);
         const category = decisionErrorCategory(error);
-        if (!retryable) {
+        if (!canFailover) {
           return { ok: false, model, request, error };
+        }
+        if (retryableTransport) {
+          sawRetryableTransport = true;
         }
         const nextModel = order[index + 1];
         if (nextModel !== undefined) {
@@ -185,7 +202,7 @@ export async function runWithDecisionModelPool<TRequest, TResponse>(
           );
           continue;
         }
-        if (pass + 1 < maxPasses) {
+        if (sawRetryableTransport && pass + 1 < maxPasses) {
           lastCategory = category;
           break;
         }

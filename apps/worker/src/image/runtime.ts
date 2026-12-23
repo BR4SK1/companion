@@ -57,17 +57,6 @@ export function startImageRuntime(input: {
   };
 
   const processJob = async (job: ImageJob): Promise<void> => {
-    if (
-      !isPhotoWorthy({
-        patternId: job.patternId,
-        userText: job.userText,
-        patternIds: input.patternIds,
-      })
-    ) {
-      await input.store.markSkipped(job.id, "not_photo_worthy");
-      return;
-    }
-
     try {
       const familiarityTier =
         input.loadFamiliarityTier !== undefined

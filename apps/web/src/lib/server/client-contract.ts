@@ -24,18 +24,23 @@ import type { WorkerMessage } from "./worker-client";
  */
 const IMAGE_MESSAGE_MARKER = "*sends a picture*";
 const IMAGE_ACTION_MARKER_PATTERN =
-  /\*\s*(?:sends|takes|snaps)\s+(?:a\s+)?(?:picture|photo|selfie)\s*\*/gi;
+  /\*\s*(?:sends|takes|snaps)\s+(?:a\s+)?(?:picture|photo|pic|selfie|snapshot)\s*\*/gi;
+const BRACKETED_PHOTO_DIRECTION_PATTERN =
+  /(?:!\s*)?\[\s*(?:(?:photo|pic(?:ture)?|image|selfie|snapshot|taken moments ago)\s*(?::|[-–—]|\b(?:of|attached)\b)[^\]]*|(?:sends|takes|snaps)\s+(?:a\s+)?(?:picture|photo|pic|selfie|snapshot)[^\]]*)\s*\](?:\([^)]*\))?|\[\s*(?:photo|pic(?:ture)?|image|selfie|snapshot)\s*\](?!\()/gi;
 
 function stripAssistantImageActionMarkers(text: string): string {
-  if (!text.includes("*")) return text;
+  if (!text.includes("*") && !text.includes("[")) return text;
   const cleanedLines = text
     .split("\n")
     .map((line) => {
-      const hadMarker = IMAGE_ACTION_MARKER_PATTERN.test(line);
+      const hadStarMarker = IMAGE_ACTION_MARKER_PATTERN.test(line);
       IMAGE_ACTION_MARKER_PATTERN.lastIndex = 0;
-      if (!hadMarker) return line;
+      const hadBracketMarker = BRACKETED_PHOTO_DIRECTION_PATTERN.test(line);
+      BRACKETED_PHOTO_DIRECTION_PATTERN.lastIndex = 0;
+      if (!hadStarMarker && !hadBracketMarker) return line;
       return line
         .replace(IMAGE_ACTION_MARKER_PATTERN, "")
+        .replace(BRACKETED_PHOTO_DIRECTION_PATTERN, "")
         .replace(/[ \t]{2,}/g, " ")
         .trim();
     });

@@ -193,6 +193,9 @@ function parseSnapshot(value: unknown): ReconciledSnapshot | null {
       inScene,
       chapter: typeof raw.chapter === "string" ? raw.chapter : null,
       activity: typeof raw.activity === "string" ? raw.activity : null,
+      ...(typeof raw.posture === "string" || raw.posture === null
+        ? { posture: raw.posture }
+        : {}),
       ...(typeof raw.pacing === "string" ? { pacing: raw.pacing } : {}),
       ...(typeof raw.userClimaxThisTurn === "boolean"
         ? { userClimaxThisTurn: raw.userClimaxThisTurn }

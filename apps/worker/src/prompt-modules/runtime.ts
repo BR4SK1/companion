@@ -129,13 +129,16 @@ export async function runPromptModules(
             modules: gatedModules,
             state: deps.state,
           })),
-        call: (candidateRequest) => deps.callDecisions(candidateRequest),
+        call: async (candidateRequest) => {
+          const rawResponse = await deps.callDecisions(candidateRequest);
+          return parseDecisionsExchange(candidateRequest, rawResponse);
+        },
       });
       request = decisionCall.request;
       if (!decisionCall.ok) {
         throw decisionCall.error;
       }
-      response = parseDecisionsExchange(request, decisionCall.response);
+      response = decisionCall.response;
     } catch (error) {
       failure = error instanceof OpenRouterTransportError
         ? "decision_transport"

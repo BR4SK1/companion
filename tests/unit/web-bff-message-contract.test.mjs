@@ -303,12 +303,16 @@ describe("BFF message contract: send acceptance through the client shape", () =>
     assert.equal(message.role, original.role);
   });
 
-  it("strips model-imitated image action markers from assistant text replies", () => {
+  it("strips model-imitated image action markers and bracketed photo directions from assistant text replies", () => {
     const polluted = workerMessage({
       role: "assistant",
-      content: "*laughs*\n\nWait for me? *sends a picture*\n\n*sends a picture*\n\n*takes picture*",
+      content:
+        "*laughs*\n\nWait for me? *sends a picture*\n\n*sends a picture*\n\n*takes picture*\n\n[Photo: looking over my shoulder]\n\n[Selfie: smiling](fake.jpg)\n\nKeep [photo](https://example.com)",
     });
     const message = toClientMessage(polluted);
-    assert.equal(message.text, "*laughs*\n\nWait for me?");
+    assert.equal(
+      message.text,
+      "*laughs*\n\nWait for me?\n\nKeep [photo](https://example.com)",
+    );
   });
 });
