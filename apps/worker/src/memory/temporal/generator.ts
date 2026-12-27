@@ -51,7 +51,15 @@ const COVERAGE_SELECTION_VERSION = "coverage-v4";
 const SUMMARY_MIN_TOKENS = 6000;
 const SUMMARY_TOKENS_PER_MESSAGE = 6;
 const SUMMARY_MAX_TOKENS = 8000;
-const SUMMARY_CHARS_PER_TOKEN = 3;
+
+// Visible summary length is decoupled from the provider max_tokens ceiling
+// (which must include hidden reasoning tokens). Keeping summaries concise and
+// proportionate to period activity prevents stacked recent leaves from
+// dominating the chat prompt.
+const SUMMARY_MIN_MEMORY_CHARS = 600;
+const SUMMARY_BASE_MEMORY_CHARS = 500;
+const SUMMARY_MEMORY_CHARS_PER_MESSAGE = 18;
+const SUMMARY_MAX_MEMORY_CHARS = 1800;
 
 const LEAF_KINDS: readonly TemporalPeriod["kind"][] = ["morning", "afternoon", "night"];
 
@@ -75,12 +83,16 @@ export function getSummaryBudget(messageCount: number): {
     SUMMARY_MAX_TOKENS,
     Math.max(SUMMARY_MIN_TOKENS, normalizedCount * SUMMARY_TOKENS_PER_MESSAGE),
   );
+  const maxMemoryChars = Math.min(
+    SUMMARY_MAX_MEMORY_CHARS,
+    Math.max(
+      SUMMARY_MIN_MEMORY_CHARS,
+      SUMMARY_BASE_MEMORY_CHARS + normalizedCount * SUMMARY_MEMORY_CHARS_PER_MESSAGE,
+    ),
+  );
   return {
     maxTokens,
-    maxMemoryChars: Math.max(
-      800,
-      Math.min(6000, Math.floor(maxTokens * SUMMARY_CHARS_PER_TOKEN)),
-    ),
+    maxMemoryChars,
   };
 }
 
@@ -606,16 +618,19 @@ export async function generateTemporalSummary(
   if (source === null || source.messageCount === 0) return null;
 
   const promptHash = promptContentHash(deps.systemPrompt);
+  const budget = getSummaryBudget(source.messageCount);
   // The generation fingerprint includes every generation-affecting input:
-  // prompt version, the exact prompt content, the configured model, and the
-  // source selection. A model change (WORKER_MEMORY_MODEL) or a same-version
-  // prompt edit invalidates the cached summary and forces regeneration.
+  // prompt version, the exact prompt content, the configured model, the
+  // visible summary budget, and the source selection. A model change
+  // (WORKER_MEMORY_MODEL), budget change, or same-version prompt edit
+  // invalidates the cached summary and forces regeneration.
   const sourceFingerprint = fingerprint([
     TEMPORAL_SUMMARY_PROMPT_VERSION,
     promptHash,
     deps.config.model,
     period.kind,
     period.periodKey,
+    `budget:${String(budget.maxMemoryChars)}`,
     ...source.fingerprintParts,
   ]);
   const existing = await getTemporalSummary(deps.pool, period);

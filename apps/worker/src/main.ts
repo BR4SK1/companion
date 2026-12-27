@@ -83,6 +83,10 @@ import {
   renderProfileSection,
 } from "./memory/chat-context.ts";
 import { getTemporalSummaryPromptContext } from "./memory/temporal/store.ts";
+import {
+  getOpenPeriodContinuitySection,
+  mergeTemporalRecentMemories,
+} from "./memory/temporal/open-period.ts";
 import { getProfileDocument } from "./memory/profiles-v2.ts";
 import { memoryErrorCategory } from "./memory/errors.ts";
 import { createEmbeddingClient } from "./memory/embeddings.ts";
@@ -552,8 +556,9 @@ async function main(): Promise<void> {
 
         let temporalContext: string | undefined;
         if (memoryConfig.temporalContextEnabled) {
+          let closedRecentText: string | undefined;
           try {
-            temporalContext =
+            closedRecentText =
               (await getTemporalSummaryPromptContext(
                 pool,
                 configuration.subjects,
@@ -575,6 +580,34 @@ async function main(): Promise<void> {
               `[MEMORY] temporal context failed (continuing without it): ${memoryErrorCategory(error)}`,
             );
           }
+
+          let openPeriodSection: string | undefined;
+          try {
+            const excludedTurnIds = [
+              ...new Set([
+                turnId,
+                ...(history ?? [])
+                  .map((message) => message.turnId)
+                  .filter(
+                    (id): id is string => typeof id === "string" && id.length > 0,
+                  ),
+              ]),
+            ];
+            openPeriodSection = await getOpenPeriodContinuitySection(pool, {
+              now,
+              behavior: configuration.behavior,
+              excludedTurnIds,
+            });
+          } catch (error) {
+            console.warn(
+              `[MEMORY] open-period continuity failed (continuing without it): ${memoryErrorCategory(error)}`,
+            );
+          }
+
+          temporalContext = mergeTemporalRecentMemories(
+            closedRecentText,
+            openPeriodSection,
+          );
         }
 
         let profileSection: string | undefined;
