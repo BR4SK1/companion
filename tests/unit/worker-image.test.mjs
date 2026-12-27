@@ -20,6 +20,7 @@ import {
 } from "../../apps/worker/src/image/context.ts";
 import { startImageRuntime } from "../../apps/worker/src/image/runtime.ts";
 import { imageMigrations } from "../../apps/worker/src/image/migrations.ts";
+import { runEngineOnce } from "../../apps/worker/src/work/engine.ts";
 
 function webpVp8x(width, height) {
   const buf = Buffer.alloc(30);
@@ -113,6 +114,73 @@ describe("image familiarity and return", () => {
       shots: [],
     }}), true);
     assert.deepEqual(calls, [id, id]);
+  });
+
+  it("flushes due offline albums via publishAlbumBeforeTurn ahead of queued return turns", async () => {
+    const events = [];
+    const id = "morning-change:2026-12-27";
+    const runtime = createOfflinePhotoRuntime({
+      store: {
+        expireAlbums: async () => { events.push("expire"); },
+        nextDueAlbumForReturn: async () => id,
+      },
+      publishAlbum: async () => {
+        events.push("passive-publish");
+        return false;
+      },
+      publishAlbumBeforeTurn: async (eventId) => {
+        events.push(`before-turn:${eventId}`);
+        return true;
+      },
+    });
+    assert.equal(await runtime.flushDueBeforeTurn(), true);
+    assert.deepEqual(events, ["expire", `before-turn:${id}`]);
+  });
+
+  it("runs beforeClaimTurn ahead of claimNextTurn and forwards availabilityHoldStarted to onTurnPublished", async () => {
+    const order = [];
+    let publishedOutcome = null;
+    const result = await runEngineOnce({
+      leaseSeconds: 30,
+      pollSeconds: 1,
+      beforeClaimTurn: async () => {
+        order.push("beforeClaimTurn");
+      },
+      store: {
+        claimNextTurn: async () => {
+          order.push("claimNextTurn");
+          return {
+            kind: "claimed",
+            work: {
+              turn: { id: "turn-brb", attempt: 1, createdAt: "2026-12-27T16:17:38.000Z" },
+              messages: [{ id: "m-1", role: "user", content: "sure go change" }],
+            },
+          };
+        },
+        renewLease: async () => true,
+        publishReply: async () => {
+          order.push("publishReply");
+          return "published";
+        },
+      },
+      processTurn: async () => ({
+        reply: "ok brb!",
+        selectedPatternId: "cozy_roleplay",
+        availabilityHoldStarted: true,
+      }),
+      onTurnPublished: (_turnId, outcome) => {
+        order.push("onTurnPublished");
+        publishedOutcome = outcome;
+      },
+    });
+    assert.equal(result, "worked");
+    assert.deepEqual(order, [
+      "beforeClaimTurn",
+      "claimNextTurn",
+      "publishReply",
+      "onTurnPublished",
+    ]);
+    assert.equal(publishedOutcome?.availabilityHoldStarted, true);
   });
 });
 

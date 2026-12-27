@@ -14,6 +14,8 @@ export function createOfflinePhotoRuntime(input: {
   readonly clients: Pick<ImageServiceClients, "renderOfflineShot">;
   readonly loadAccess: () => Promise<PhotoAccess>;
   readonly publishAlbum: (eventId: string) => Promise<boolean>;
+  /** Optional publisher used when flushing a due album right before claiming a queued return turn. */
+  readonly publishAlbumBeforeTurn?: (eventId: string) => Promise<boolean>;
   readonly timeoutMs: number;
   readonly maxAttempts: number;
   readonly log: (message: string) => void;
@@ -94,5 +96,14 @@ export function createOfflinePhotoRuntime(input: {
     },
 
     publishReady,
+
+    flushDueBeforeTurn: async (): Promise<boolean> => {
+      await input.store.expireAlbums();
+      const eventId = await input.store.nextDueAlbumForReturn();
+      if (eventId === null) return false;
+      if (active?.id === eventId) active = null;
+      const publish = input.publishAlbumBeforeTurn ?? input.publishAlbum;
+      return publish(eventId);
+    },
   };
 }

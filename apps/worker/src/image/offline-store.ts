@@ -173,19 +173,34 @@ export function createOfflineImageStore(
       return rows[0]?.id ?? null;
     },
 
+    nextDueAlbumForReturn: async (): Promise<string | null> => {
+      const { rows } = await pool.query<{ id: string }>(
+        `SELECT event.id FROM image_offline_event AS event
+         WHERE event.closed_at IS NULL
+           AND event.return_at <= clock_timestamp() AND event.publish_by > clock_timestamp()
+           AND EXISTS (SELECT 1 FROM image_job WHERE offline_event_id = event.id AND status = 'rendered')
+         ORDER BY event.return_at LIMIT 1`,
+      );
+      return rows[0]?.id ?? null;
+    },
+
     prepareAlbum: async (
       client: PostgresPoolClient,
       id: string,
       access: PhotoAccess,
+      options?: { readonly allowElapsedUnmarkedReturn?: boolean },
     ): Promise<ReadyAlbum | null> => {
+      const requireCompleted = options?.allowElapsedUnmarkedReturn !== true;
       const {
         rows: [event],
       } = await client.query<{ publish_by: Date; photo_access: number }>(
         `SELECT publish_by, photo_access FROM image_offline_event
-         WHERE id = $1 AND completed_at IS NOT NULL AND closed_at IS NULL
+         WHERE id = $1
+           AND ($2::boolean = false OR completed_at IS NOT NULL)
+           AND closed_at IS NULL
            AND return_at <= clock_timestamp() AND publish_by > clock_timestamp()
          FOR UPDATE`,
-        [id],
+        [id, requireCompleted],
       );
       if (event === undefined) return null;
       const allowed = Math.min(access, event.photo_access);
@@ -226,6 +241,12 @@ export function createOfflineImageStore(
       album: ReadyAlbum,
       messageId: string,
     ): Promise<void> => {
+      await client.query(
+        `UPDATE image_offline_event
+         SET completed_at = COALESCE(completed_at, GREATEST(return_at, clock_timestamp()))
+         WHERE id = $1 AND closed_at IS NULL`,
+        [album.id],
+      );
       for (const jobId of album.jobIds)
         await images.linkMessage(client, jobId, messageId);
       await closeAlbum(client, album.id, messageId);

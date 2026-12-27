@@ -342,7 +342,8 @@ export interface TurnProcessorDeps {
 export interface TurnOutcome {
   readonly reply: string;
   readonly selectedPatternId: string | null;
-
+  /** True when a prompt module activated a future availability hold (departure/brb) on this turn. */
+  readonly availabilityHoldStarted?: boolean;
 }
 
 function sanitizeConversationMessages(
@@ -988,6 +989,7 @@ export async function processTurnWork(
   }
 
   let promptModuleChunks: readonly PromptModulePromptOutput[] = [];
+  let availabilityHoldStarted = false;
   const moduleServices = deps.promptModules;
   if (moduleServices !== undefined) {
     try {
@@ -1048,6 +1050,19 @@ export async function processTurnWork(
           ),
           ...(deps.log !== undefined ? { log: deps.log } : {}),
         });
+        const turnCreatedMs = Date.parse(work.turn.createdAt);
+        const holdReferenceMs = Number.isFinite(turnCreatedMs)
+          ? turnCreatedMs
+          : attemptReferenceTime.getTime();
+        for (const output of promptModuleChunks) {
+          if (
+            output.unavailableUntil !== undefined &&
+            output.unavailableUntil !== null &&
+            output.unavailableUntil.getTime() > holdReferenceMs
+          ) {
+            availabilityHoldStarted = true;
+          }
+        }
         if (deps.applyAvailabilityHold !== undefined) {
           for (const output of promptModuleChunks) {
             if (output.unavailableUntil !== undefined) {
@@ -1290,5 +1305,6 @@ export async function processTurnWork(
   return {
     reply,
     selectedPatternId: selected !== undefined ? selected.id : null,
+    ...(availabilityHoldStarted ? { availabilityHoldStarted: true } : {}),
   };
 }

@@ -24,6 +24,7 @@ import process from "node:process";
 import {
   closePostgresPool,
   createPostgresPool,
+  withTransaction,
   type PostgresPoolClient,
 } from "@companion/postgres";
 import { postJson } from "@companion/openrouter/transport";
@@ -722,6 +723,26 @@ async function main(): Promise<void> {
               };
             },
           }),
+        publishAlbumBeforeTurn: (eventId) =>
+          store.publishScheduledAssistantMessage({
+            skipIfUserMessagesQueued: false,
+            prepare: async (client) => {
+              const album = await offlineImages.prepareAlbum(
+                client,
+                eventId,
+                await loadPhotoAccess(client),
+                { allowElapsedUnmarkedReturn: true },
+              );
+              if (album === null) return null;
+              return {
+                content: IMAGE_MESSAGE_MARKER,
+                validUntil: album.publishBy,
+                cancel: (transaction) => offlineImages.cancelAlbum(transaction, eventId),
+                recordPublication: (transaction, messageId) =>
+                  offlineImages.publishAlbum(transaction, album, messageId),
+              };
+            },
+          }),
         log: (message) => console.log(message),
       });
 
@@ -872,6 +893,19 @@ async function main(): Promise<void> {
       {
         store,
         canStartNewTurn: provisionedRoutineStore.canStartNewTurn,
+        ...(imageRuntime !== undefined
+          ? {
+              beforeClaimTurn: async () => {
+                const status = await store.getThreadStatus();
+                if (status.queuedUserMessages === 0 || status.generating) return;
+                const canStart = await withTransaction(pool, (client) =>
+                  provisionedRoutineStore.canStartNewTurn(client),
+                );
+                if (!canStart) return;
+                await imageRuntime?.flushDueBeforeTurn();
+              },
+            }
+          : {}),
         processTurn: (work, { leaseOwner }) =>
           processTurnWork(work, {
             decisionModel: config.openrouter.decisionModel,
@@ -1078,9 +1112,15 @@ async function main(): Promise<void> {
         pollSeconds: config.pollSeconds,
         ownerLabel: "companion-worker",
         log: (message) => console.log(message),
-        onTurnPublished: (turnId) => {
+        onTurnPublished: (turnId, outcome) => {
           memoryRuntime?.onTurnPublished(turnId);
           if (imageStore !== undefined) {
+            if (outcome.availabilityHoldStarted === true) {
+              console.log(
+                `[IMAGE] skipped turn ${turnId} (departure availability hold active)`,
+              );
+              return;
+            }
             const provisionedImageStore = imageStore;
             void (async () => {
               const input = await store.getPublishedTurnImageInput(turnId);
