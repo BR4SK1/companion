@@ -536,6 +536,7 @@ describe("chat diagnostics: successful reply unchanged", () => {
     const { deps, logs, outcomes } = harness({ rawChatResponse: raw });
     await assert.rejects(processTurnWork(work, deps), /blank reply/);
     assert.equal(outcomes[0].outcome.applicationRejection, "chat response contains a blank reply");
+    assert.equal(outcomes[0].outcome.replyContent, null);
     assert.deepEqual(outcomes[0].outcome.response.choices, raw.choices);
     const [record] = diagnostics(logs);
     assert.equal(record.outcome, "responded");

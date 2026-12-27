@@ -1279,7 +1279,7 @@ export async function processTurnWork(
       outcome: {
         kind: "responded",
         response: chatResponse,
-        replyContent: reply,
+        replyContent: applicationRejection === null ? reply : null,
         applicationRejection,
       },
     });
