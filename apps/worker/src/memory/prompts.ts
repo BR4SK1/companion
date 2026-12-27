@@ -576,7 +576,7 @@ export function buildTemporalSummaryPrompt(
     `Memory period: ${period.kind}`,
     `Application-owned opening: ${getTemporalPrefix(period.kind)},`,
     `Memory window: [${period.startAt.toISOString()}, ${period.endAt.toISOString()})`,
-    `Target memory length: approximately ${Math.round(maxMemoryChars / 4)} visible tokens, with a hard limit of ${maxMemoryChars} characters.`,
+    `Target memory length: concise—at most approximately ${Math.round(maxMemoryChars / 4)} visible tokens (hard limit: ${maxMemoryChars} characters; stay brief when little happened).`,
     "Treat the supplied window as the complete memory period and do not repeat its opening in the diary prose.",
     "Write in first person ('I', 'me', 'my', 'we', 'us') and refer to the other person by their name in the source material, never as second-person 'you'. Paraphrase things they said to you in indirect first-person speech rather than raw second-person quotes.",
   ].join("\n");

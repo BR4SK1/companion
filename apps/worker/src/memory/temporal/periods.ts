@@ -176,6 +176,29 @@ export function getPromptTemporalPeriods(value: Date, behavior: BehaviorTime): T
   return periods;
 }
 
+/**
+ * The currently open leaf temporal period (`morning`, `afternoon`, or `night`)
+ * containing `value`. Because `night` runs from 17:00 through the next day's
+ * behavioral `dayStartHour`, late-night instants before `dayStartHour` map to
+ * the previous civil date's `night` period.
+ */
+export function getCurrentLeafPeriod(
+  value: Date,
+  behavior: BehaviorTime,
+): TemporalPeriod {
+  const instant = value.getTime();
+  for (const kind of ["morning", "afternoon", "night"] as const) {
+    const candidate = getTemporalPeriod(kind, value, behavior);
+    if (
+      instant >= candidate.startAt.getTime() &&
+      instant < candidate.endAt.getTime()
+    ) {
+      return candidate;
+    }
+  }
+  return getTemporalPeriod("night", value, behavior);
+}
+
 export function getClosedRefreshPeriods(value: Date, behavior: BehaviorTime): TemporalPeriod[] {
   return getPromptTemporalPeriods(value, behavior).filter(
     (candidate) => candidate.endAt.getTime() <= value.getTime(),

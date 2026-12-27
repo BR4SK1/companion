@@ -41,6 +41,7 @@ import { articleMigrations } from "../../apps/worker/src/articles/migrations.ts"
 import { temporalMigrations } from "../../apps/worker/src/temporal/migrations.ts";
 import { loadMemoryConfig } from "../../apps/worker/src/memory/config.ts";
 import { loadMemoryConfiguration } from "../../apps/worker/src/memory/subjects.ts";
+import { upsertProductionFacts } from "../../apps/worker/src/memory/facts.ts";
 import { ingestTurns } from "../../apps/worker/src/memory/ingest.ts";
 import { selectTurnsAfterWatermark } from "../../apps/worker/src/memory/source.ts";
 import { runScheduledConsolidation } from "../../apps/worker/src/memory/consolidation.ts";
@@ -64,6 +65,10 @@ import {
 import { generateTemporalSummary } from "../../apps/worker/src/memory/temporal/generator.ts";
 import { getPreviousPeriod, getTemporalPeriod } from "../../apps/worker/src/memory/temporal/periods.ts";
 import { getTemporalSummaryPromptContext } from "../../apps/worker/src/memory/temporal/store.ts";
+import {
+  getOpenPeriodContinuitySection,
+  mergeTemporalRecentMemories,
+} from "../../apps/worker/src/memory/temporal/open-period.ts";
 import { generateProfileIfNeeded, getProfileDocument } from "../../apps/worker/src/memory/profiles-v2.ts";
 import {
   renderProfileSection,
@@ -293,6 +298,7 @@ describe("memory domain work (PostgreSQL)", { skip: !hasDatabase }, () => {
       "0004_memory_semantic_shadow",
       "0021_memory_operation_turn_attribution",
       "0037_memory_temporal_output_failure",
+      "0038_memory_core_memory",
     ]);
     const tables = await pool.query(
       `SELECT table_name FROM information_schema.tables
@@ -913,7 +919,7 @@ describe("memory domain work (PostgreSQL)", { skip: !hasDatabase }, () => {
       assert.deepEqual(metadata, {
         origin_period_key: morning.periodKey, validation_reason: reason, error_category: category,
         finish_reason: finishReason === "unknown provider value" ? "other" : finishReason,
-        max_tokens: 3000, input_tokens: 123, output_tokens: 456,
+        max_tokens: 6000, input_tokens: 123, output_tokens: 456,
       });
     });
   }
@@ -987,6 +993,105 @@ describe("memory domain work (PostgreSQL)", { skip: !hasDatabase }, () => {
       early.recentText === undefined ||
         !early.recentText.includes("2026-06-15-morning"),
     );
+  });
+
+  it("surfaces ended-session open-period facts while excluding active-session turns and interaction beats", async () => {
+    // 2026-06-15 18:15 EDT (22:15Z) -> inside 2026-06-15-night [21:00Z, next 08:00Z)
+    const endedTurnId = await seedTurnAt(
+      pool,
+      store,
+      "We went to the museum and saw fossils.",
+      new Date("2026-06-15T22:15:00Z"),
+    );
+    // 2026-06-15 21:00 EDT (2026-06-16T01:00Z) -> active current-session turn
+    const activeTurnId = await seedTurnAt(
+      pool,
+      store,
+      "What are you up to?",
+      new Date("2026-06-16T01:00:00Z"),
+    );
+    // Earlier afternoon turn (before 17:00 EDT = 21:00Z) -> outside night period
+    const afternoonTurnId = await seedTurnAt(
+      pool,
+      store,
+      "Heading out to the museum.",
+      new Date("2026-06-15T19:00:00Z"),
+    );
+
+    const baseFact = {
+      condition: null,
+      consequence: null,
+      topics: ["museum"],
+      explicitness: "explicit",
+      evidenceBasis: "direct_statement",
+      extractionVersion: "v1",
+      ingestVersion: "v1",
+    };
+    await upsertProductionFacts(
+      pool,
+      [
+        {
+          ...baseFact,
+          factKey: "open-ended-fact",
+          turnId: endedTurnId,
+          turnKey: endedTurnId,
+          articleReactionId: null,
+          subject: "user",
+          kind: "fact",
+          claim: "OWNER saw local sea creature fossils at the museum.",
+          observedAt: new Date("2026-06-15T22:15:00Z"),
+        },
+        {
+          ...baseFact,
+          factKey: "open-ended-interaction",
+          turnId: endedTurnId,
+          turnKey: endedTurnId,
+          articleReactionId: null,
+          subject: "assistant",
+          kind: "observed_interaction",
+          claim: "Raw roleplay interaction beat that must not surface.",
+          observedAt: new Date("2026-06-15T22:16:00Z"),
+        },
+        {
+          ...baseFact,
+          factKey: "open-active-fact",
+          turnId: activeTurnId,
+          turnKey: activeTurnId,
+          articleReactionId: null,
+          subject: "user",
+          kind: "fact",
+          claim: "Fact from the currently visible session turn.",
+          observedAt: new Date("2026-06-16T01:00:00Z"),
+        },
+        {
+          ...baseFact,
+          factKey: "open-afternoon-fact",
+          turnId: afternoonTurnId,
+          turnKey: afternoonTurnId,
+          articleReactionId: null,
+          subject: "user",
+          kind: "fact",
+          claim: "Fact from the already-closed afternoon period.",
+          observedAt: new Date("2026-06-15T19:00:00Z"),
+        },
+      ],
+      new Map(),
+    );
+
+    const openSection = await getOpenPeriodContinuitySection(pool, {
+      now: new Date("2026-06-16T01:05:00Z"), // 9:05 PM EDT
+      behavior: BEHAVIOR,
+      excludedTurnIds: [activeTurnId],
+    });
+    assert.ok(openSection !== undefined);
+    assert.ok(openSection.includes('<earlier_tonight date="2026-06-15">'));
+    assert.ok(openSection.includes("OWNER saw local sea creature fossils at the museum."));
+    assert.ok(!openSection.includes("Raw roleplay interaction beat"));
+    assert.ok(!openSection.includes("Fact from the currently visible session turn."));
+    assert.ok(!openSection.includes("Fact from the already-closed afternoon period."));
+
+    const merged = mergeTemporalRecentMemories(undefined, openSection);
+    assert.ok(merged?.startsWith("<recent_memories>\n<earlier_tonight"));
   });
 
   it("generates observation profiles gated by the observation fingerprint", async () => {

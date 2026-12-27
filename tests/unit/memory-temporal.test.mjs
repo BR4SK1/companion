@@ -19,7 +19,17 @@ import {
   selectCoveragePairs,
   splitSource,
 } from "../../apps/worker/src/memory/temporal/generator.ts";
-import { getTemporalPeriod } from "../../apps/worker/src/memory/temporal/periods.ts";
+import {
+  getCurrentLeafPeriod,
+  getTemporalPeriod,
+} from "../../apps/worker/src/memory/temporal/periods.ts";
+import {
+  getOpenPeriodContinuitySection,
+  loadOpenPeriodContinuityFacts,
+  mergeTemporalRecentMemories,
+  renderOpenPeriodFactsSection,
+  selectOpenPeriodFacts,
+} from "../../apps/worker/src/memory/temporal/open-period.ts";
 
 const NY4 = { timezone: "America/New_York", dayStartHour: 4 };
 
@@ -161,13 +171,22 @@ describe("temporal summary prompts", () => {
   });
 
   it("scales the budget with message count and clamps it", () => {
+    const tiny = getSummaryBudget(2);
+    assert.equal(tiny.maxTokens, 6000);
+    assert.equal(tiny.maxMemoryChars, 600);
+    assert.deepEqual(getSummaryBudget(0), getSummaryBudget(1));
+
     const small = getSummaryBudget(10);
     assert.equal(small.maxTokens, 6000);
-    assert.equal(small.maxMemoryChars, 6000);
-    assert.deepEqual(getSummaryBudget(0), getSummaryBudget(1));
+    assert.equal(small.maxMemoryChars, 680);
+
+    const medium = getSummaryBudget(40);
+    assert.equal(medium.maxTokens, 6000);
+    assert.equal(medium.maxMemoryChars, 1220);
+
     const large = getSummaryBudget(2000);
     assert.equal(large.maxTokens, 8000);
-    assert.equal(large.maxMemoryChars, 6000);
+    assert.equal(large.maxMemoryChars, 1800);
   });
 });
 
@@ -243,5 +262,278 @@ describe("coverage-v4 selection", () => {
     const chunks = splitSource(huge);
     assert.equal(chunks.length, 2);
     assert.deepEqual(splitSource([]), [[]]);
+  });
+});
+
+describe("open-period continuity", () => {
+  function fact(overrides = {}) {
+    return {
+      id: "f-1",
+      turnId: "00000000-0000-0000-0000-000000000001",
+      subjectId: "user",
+      subjectRole: "user",
+      sourceLabel: "Sam",
+      kind: "fact",
+      claim: "Sam visited the natural history museum.",
+      observedAt: new Date("2026-12-26T23:20:00Z"), // 6:20 PM EST
+      ...overrides,
+    };
+  }
+
+  it("resolves the currently open leaf period including late-night rollover", () => {
+    // 2026-12-26 09:00 EST -> morning [04:00, 12:00)
+    const morning = getCurrentLeafPeriod(new Date("2026-12-26T14:00:00Z"), NY4);
+    assert.equal(morning.kind, "morning");
+    assert.equal(morning.periodKey, "2026-12-26-morning");
+
+    // 2026-12-26 12:00 EST exact boundary -> afternoon [12:00, 17:00)
+    const noon = getCurrentLeafPeriod(new Date("2026-12-26T17:00:00Z"), NY4);
+    assert.equal(noon.kind, "afternoon");
+    assert.equal(noon.periodKey, "2026-12-26-afternoon");
+
+    // 2026-12-26 23:00 EST -> night [17:00, next 04:00)
+    const evening = getCurrentLeafPeriod(new Date("2026-12-27T04:00:00Z"), NY4);
+    assert.equal(evening.kind, "night");
+    assert.equal(evening.periodKey, "2026-12-26-night");
+
+    // 2026-12-27 01:30 EST (before dayStartHour 4) -> still 2026-12-26-night
+    const lateNight = getCurrentLeafPeriod(new Date("2026-12-27T06:30:00Z"), NY4);
+    assert.equal(lateNight.kind, "night");
+    assert.equal(lateNight.periodKey, "2026-12-26-night");
+
+    // 2026-12-27 04:00 EST -> new behavioral day morning
+    const nextMorning = getCurrentLeafPeriod(new Date("2026-12-27T09:00:00Z"), NY4);
+    assert.equal(nextMorning.kind, "morning");
+    assert.equal(nextMorning.periodKey, "2026-12-27-morning");
+  });
+
+  it("excludes interaction beats and picks the highest-signal fact per turn", () => {
+    const selected = selectOpenPeriodFacts([
+      fact({
+        id: "f-inter",
+        turnId: "t1",
+        kind: "observed_interaction",
+        claim: "Raw roleplay beat that must stay excluded.",
+      }),
+      fact({
+        id: "f-cond",
+        turnId: "t1",
+        kind: "conditional_pattern",
+        claim: "Physical reflex that must stay excluded.",
+      }),
+      fact({
+        id: "f-pref",
+        turnId: "t1",
+        subjectRole: "assistant",
+        sourceLabel: "Alex",
+        kind: "preference",
+        claim: "Assistant reflection on the same turn.",
+      }),
+      fact({
+        id: "f-user-fact",
+        turnId: "t1",
+        subjectRole: "user",
+        sourceLabel: "Sam",
+        kind: "fact",
+        claim: "Sam saw seven fossils at the museum.",
+      }),
+      fact({
+        id: "f-t2",
+        turnId: "t2",
+        subjectRole: "assistant",
+        sourceLabel: "Alex",
+        kind: "preference",
+        claim: "Alex enjoyed hearing about the fossils.",
+        observedAt: new Date("2026-12-26T23:25:00Z"),
+      }),
+    ], { timezone: "America/New_York" });
+
+    assert.equal(selected.length, 2);
+    assert.equal(selected[0].id, "f-user-fact");
+    assert.equal(selected[1].id, "f-t2");
+  });
+
+  it("narrows to fact turns when enough factual turns exist and spreads across early + recent turns", () => {
+    const baseMs = Date.parse("2026-12-26T22:15:00Z"); // 5:15 PM EST
+    const items = [];
+    for (let i = 0; i < 16; i += 1) {
+      items.push(
+        fact({
+          id: `f-${String(i).padStart(2, "0")}`,
+          turnId: `t-${String(i).padStart(2, "0")}`,
+          subjectRole: i % 3 === 0 ? "assistant" : "user",
+          sourceLabel: i % 3 === 0 ? "Alex" : "Sam",
+          kind: "fact",
+          claim: `Topic number ${String(i)} discussed earlier tonight.`,
+          observedAt: new Date(baseMs + i * 10 * 60_000),
+        }),
+      );
+    }
+    // Add a preference-only turn that should be dropped once >=4 fact turns exist.
+    items.push(
+      fact({
+        id: "f-pref-only",
+        turnId: "t-pref",
+        subjectRole: "assistant",
+        sourceLabel: "Alex",
+        kind: "preference",
+        claim: "Passing preference from a roleplay turn.",
+        observedAt: new Date(baseMs + 5 * 60_000),
+      }),
+    );
+
+    const selected = selectOpenPeriodFacts(items, {
+      maxItems: 8,
+      maxChars: 1500,
+      timezone: "America/New_York",
+    });
+
+    assert.equal(selected.length, 8);
+    assert.ok(!selected.some((item) => item.id === "f-pref-only"));
+    // Keeps earliest sampled user turn and the newest 4 turns in chronological order.
+    assert.equal(selected[0].id, "f-01");
+    assert.equal(selected[selected.length - 1].id, "f-15");
+    for (let i = 1; i < selected.length; i += 1) {
+      assert.ok(selected[i - 1].observedAt.getTime() <= selected[i].observedAt.getTime());
+    }
+  });
+
+  it("enforces maxChars while preserving earliest anchor and newest tail", () => {
+    const baseMs = Date.parse("2026-12-26T22:15:00Z");
+    const items = Array.from({ length: 10 }, (_, i) =>
+      fact({
+        id: `f-${String(i)}`,
+        turnId: `t-${String(i)}`,
+        subjectRole: i === 0 || i >= 7 ? "user" : "assistant",
+        sourceLabel: i === 0 || i >= 7 ? "Sam" : "Alex",
+        claim: `Detailed recap item ${String(i)} ` + "word ".repeat(30),
+        observedAt: new Date(baseMs + i * 10 * 60_000),
+      }),
+    );
+
+    const selected = selectOpenPeriodFacts(items, {
+      maxItems: 10,
+      maxChars: 750,
+      maxClaimChars: 160,
+      timezone: "America/New_York",
+    });
+
+    assert.ok(selected.length < 10);
+    assert.equal(selected[0].id, "f-0");
+    assert.equal(selected[selected.length - 1].id, "f-9");
+  });
+
+  it("renders period-specific XML tags with local timestamps and XML escaping", () => {
+    const night = getCurrentLeafPeriod(new Date("2026-12-27T04:00:00Z"), NY4);
+    const rendered = renderOpenPeriodFactsSection({
+      period: night,
+      timezone: "America/New_York",
+      facts: [
+        fact({
+          claim: "Sam shared <details> & photos about the exhibit.",
+          observedAt: new Date("2026-12-26T23:20:00Z"), // 6:20 PM EST
+        }),
+      ],
+    });
+    assert.ok(rendered !== undefined);
+    assert.ok(rendered.startsWith('<earlier_tonight date="2026-12-26">\n'));
+    assert.ok(rendered.includes("ended earlier conversation(s)"));
+    assert.ok(rendered.includes("- [6:20 PM] (Sam) Sam shared &lt;details&gt; &amp; photos about the exhibit."));
+    assert.ok(rendered.endsWith("\n</earlier_tonight>"));
+
+    const morning = getCurrentLeafPeriod(new Date("2026-12-26T14:00:00Z"), NY4);
+    const morningRendered = renderOpenPeriodFactsSection({
+      period: morning,
+      timezone: "America/New_York",
+      facts: [fact({ observedAt: new Date("2026-12-26T13:05:00Z") })],
+    });
+    assert.ok(morningRendered?.startsWith('<earlier_this_morning date="2026-12-26">'));
+
+    const afternoon = getCurrentLeafPeriod(new Date("2026-12-26T20:00:00Z"), NY4);
+    const afternoonRendered = renderOpenPeriodFactsSection({
+      period: afternoon,
+      timezone: "America/New_York",
+      facts: [fact({ observedAt: new Date("2026-12-26T18:10:00Z") })],
+    });
+    assert.ok(afternoonRendered?.startsWith('<earlier_this_afternoon date="2026-12-26">'));
+
+    assert.equal(
+      renderOpenPeriodFactsSection({
+        period: night,
+        timezone: "America/New_York",
+        facts: [fact({ kind: "observed_interaction" })],
+      }),
+      undefined,
+    );
+  });
+
+  it("merges open-period section cleanly with closed recent memories", () => {
+    const open = '<earlier_tonight date="2026-12-26">\n- [6:20 PM] (Sam) Museum.\n</earlier_tonight>';
+    const closed = '<recent_memories>\n<this_afternoon date="2026-12-26">\nSummary.\n</this_afternoon>\n</recent_memories>';
+
+    assert.equal(mergeTemporalRecentMemories(undefined, undefined), undefined);
+    assert.equal(mergeTemporalRecentMemories(closed, undefined), closed);
+    assert.equal(
+      mergeTemporalRecentMemories(undefined, open),
+      `<recent_memories>\n${open}\n</recent_memories>`,
+    );
+    assert.equal(
+      mergeTemporalRecentMemories(closed, open),
+      `<recent_memories>\n<this_afternoon date="2026-12-26">\nSummary.\n</this_afternoon>\n${open}\n</recent_memories>`,
+    );
+  });
+
+  it("queries open-period facts with deduplicated turn exclusions and reverses DESC rows", async () => {
+    const queries = [];
+    const fakePool = {
+      query: async (sql, params) => {
+        queries.push({ sql, params });
+        return {
+          rows: [
+            {
+              id: "f-2",
+              turn_id: "00000000-0000-0000-0000-000000000002",
+              subject_id: "user",
+              subject_role: "user",
+              source_label: "Sam",
+              kind: "fact",
+              claim: "Second ended-session fact.",
+              observed_at: new Date("2026-12-27T01:25:00Z"),
+            },
+            {
+              id: "f-1",
+              turn_id: "00000000-0000-0000-0000-000000000001",
+              subject_id: "user",
+              subject_role: "user",
+              source_label: "Sam",
+              kind: "fact",
+              claim: "First ended-session fact.",
+              observed_at: new Date("2026-12-26T23:20:00Z"),
+            },
+          ],
+        };
+      },
+    };
+
+    const rows = await loadOpenPeriodContinuityFacts(fakePool, {
+      startAt: new Date("2026-12-26T22:00:00Z"),
+      endAt: new Date("2026-12-27T04:00:00Z"),
+      excludedTurnIds: ["t-active", "t-active", ""],
+    });
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].id, "f-1");
+    assert.equal(rows[1].id, "f-2");
+    assert.ok(queries[0].sql.includes("NOT (f.turn_id = ANY($4::uuid[]))"));
+    assert.deepEqual(queries[0].params[3], ["t-active"]);
+
+    const section = await getOpenPeriodContinuitySection(fakePool, {
+      now: new Date("2026-12-27T04:00:00Z"),
+      behavior: NY4,
+      excludedTurnIds: [],
+    });
+    assert.ok(section !== undefined);
+    assert.ok(!queries[1].sql.includes("f.turn_id = ANY"));
+    assert.ok(section.includes('<earlier_tonight date="2026-12-26">'));
+    assert.ok(section.indexOf("First ended-session fact.") < section.indexOf("Second ended-session fact."));
   });
 });
