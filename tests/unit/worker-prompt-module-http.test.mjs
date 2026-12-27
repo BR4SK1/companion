@@ -655,6 +655,7 @@ describe("declarative HTTP prompt modules", () => {
       );
       assert.equal(outcome.reply, "brb!");
       assert.equal(outcome.selectedPatternId, "cozy_roleplay");
+      assert.equal(outcome.availabilityHoldStarted, true);
       assert.equal(received.engagementState, "lull");
       assert.equal(received.publishedQuestion, "schedule:2026-06-15:morning_change:ask:1");
       assert.equal(received.patternId, "cozy_roleplay");

@@ -469,4 +469,77 @@ describe("offline photo jobs (PostgreSQL)", { skip: !databaseUrl }, () => {
     });
     assert.ok(followUpMsg.id);
   });
+
+  it("flushes a due unmarked offline album before claiming a queued return turn so the turn sees the dressing photos", async () => {
+    const event = fixture("worker-album-before-turn-test");
+    await offline.register(event, 2);
+    for (const position of [5, 3, 0, 4]) {
+      const claim = await offline.claimShot(event.id, 2, 60_000, 2);
+      assert.equal(claim.position, position);
+      await images.saveRendered(claim.id, render(position, event.id, claim.token));
+    }
+
+    // Simulate hold expiry while the user already queued a message during the hold,
+    // before the 15s routine tick has called markReturned().
+    const elapsedReturnAt = new Date(Date.now() - 1_000).toISOString();
+    await pool.query(
+      "UPDATE image_offline_event SET return_at = $2 WHERE id = $1",
+      [event.id, elapsedReturnAt],
+    );
+    const queuedUserMsg = await conversations.appendUserMessage({
+      content: "I thought we were staying in bed!",
+    });
+
+    const dueId = await offline.nextDueAlbumForReturn();
+    assert.equal(dueId, event.id);
+    const flushed = await conversations.publishScheduledAssistantMessage({
+      skipIfUserMessagesQueued: false,
+      prepare: async (client) => {
+        const album = await offline.prepareAlbum(client, dueId, 2, {
+          allowElapsedUnmarkedReturn: true,
+        });
+        assert.ok(album !== null);
+        return {
+          content: IMAGE_MESSAGE_MARKER,
+          validUntil: album.publishBy,
+          cancel: (tx) => offline.cancelAlbum(tx, dueId),
+          recordPublication: (tx, messageId) =>
+            offline.publishAlbum(tx, album, messageId),
+        };
+      },
+    });
+    assert.equal(flushed, true);
+
+    const {
+      rows: [eventRow],
+    } = await pool.query(
+      "SELECT completed_at, closed_at, message_id FROM image_offline_event WHERE id = $1",
+      [event.id],
+    );
+    assert.ok(eventRow.completed_at !== null);
+    assert.ok(eventRow.closed_at !== null);
+    assert.ok(eventRow.message_id !== null);
+
+    // Now claim the queued return turn and verify CHUNK[8] already includes the offline album!
+    const claimed = await conversations.claimNextTurn({
+      owner: `owner-${randomUUID()}`,
+      leaseSeconds: 60,
+    });
+    assert.equal(claimed.kind, "claimed");
+    assert.equal(claimed.work.messages[0].id, queuedUserMsg.id);
+    const visibleImages = await images.getRecentSentImagesForTurn({
+      turnId: claimed.work.turn.id,
+      sinceMessageId: null,
+      lastHistoryMessageId: null,
+      limit: 3,
+    });
+    assert.ok(visibleImages.length >= 2);
+    assert.ok(visibleImages.every((img) => img.messageId === eventRow.message_id));
+
+    await conversations.publishReply({
+      turnId: claimed.work.turn.id,
+      leaseOwner: claimed.work.turn.leaseOwner,
+      content: "I already got dressed while my phone was down!",
+    });
+  });
 });

@@ -18,6 +18,8 @@ export interface ImageRuntime {
   /** Nudge the loop after a job is enqueued; the poll timer also covers it. */
   readonly notify: () => void;
   readonly observeRoutineTick: (response: unknown) => Promise<void>;
+  /** Publish any ready offline album whose return time has passed before claiming a queued return turn. */
+  readonly flushDueBeforeTurn: () => Promise<boolean>;
 }
 
 const RENDER_BACKOFF_MS = 30_000;
@@ -166,6 +168,8 @@ export function startImageRuntime(input: {
     observeRoutineTick: async (response) => {
       if (await input.offline?.observeTick(response)) void enqueue();
     },
+    flushDueBeforeTurn: async () =>
+      (await input.offline?.flushDueBeforeTurn()) ?? false,
     close: async () => {
       closed = true;
       clearInterval(timer);

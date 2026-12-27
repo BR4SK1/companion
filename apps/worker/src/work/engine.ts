@@ -29,6 +29,12 @@ export interface EngineDeps {
   ) => Promise<TurnOutcome>;
   /** Optional transactional gate for newly created turns; expired work still recovers. */
   readonly canStartNewTurn?: (client: PostgresPoolClient) => Promise<boolean>;
+  /**
+   * Optional best-effort pre-claim hook (for example, flushing a due offline
+   * photo album right before claiming a user turn that waited behind the hold).
+   * Failures are logged and never block conversation claiming.
+   */
+  readonly beforeClaimTurn?: () => Promise<void>;
   readonly leaseSeconds: number;
   readonly pollSeconds: number;
   /** Stable-ish label for logs; the claim token itself is always unique. */
@@ -40,7 +46,10 @@ export interface EngineDeps {
    * Memory ingestion subscribes here; the hook must never block or fail the
    * engine cycle, so implementations are expected to enqueue work and return.
    */
-  readonly onTurnPublished?: (turnId: string) => void | Promise<void>;
+  readonly onTurnPublished?: (
+    turnId: string,
+    outcome: TurnOutcome,
+  ) => void | Promise<void>;
 
 }
 
@@ -62,6 +71,14 @@ export async function runEngineOnce(deps: EngineDeps): Promise<EngineCycleResult
     );
   }
   const owner = `${deps.ownerLabel ?? "worker"}:${randomUUID()}`;
+  const log = deps.log ?? (() => {});
+  if (deps.beforeClaimTurn !== undefined) {
+    try {
+      await deps.beforeClaimTurn();
+    } catch (error) {
+      log(`before-claim hook failed (continuing): ${errorMessage(error)}`);
+    }
+  }
   const claim = await deps.store.claimNextTurn({
     owner,
     leaseSeconds: deps.leaseSeconds,
@@ -73,7 +90,6 @@ export async function runEngineOnce(deps: EngineDeps): Promise<EngineCycleResult
     return "idle";
   }
   const work = claim.work;
-  const log = deps.log ?? (() => {});
   log(
     `claimed turn ${work.turn.id} (attempt ${String(work.turn.attempt)}) with ${String(work.messages.length)} message(s)`,
   );
@@ -128,7 +144,7 @@ export async function runEngineOnce(deps: EngineDeps): Promise<EngineCycleResult
       // Post-publication hook, fire-and-forget: a failing or hanging hook
       // must never affect the engine cycle, so it is invoked without await.
       try {
-        const hookResult = deps.onTurnPublished?.(work.turn.id);
+        const hookResult = deps.onTurnPublished?.(work.turn.id, outcome);
         if (hookResult instanceof Promise) void hookResult.catch(() => undefined);
       } catch {
         // synchronous hook errors are swallowed by contract
